@@ -35,19 +35,7 @@ export const READ_METHOD_ALLOWED_ARGS: Record<string, Set<string>> = {
   groupBy: new Set(OPERATION_SHAPE_KEYS.groupBy),
 }
 
-export const MUTATION_SHAPE_KEYS = {
-  create: new Set(OPERATION_SHAPE_KEYS.create),
-  createMany: new Set(OPERATION_SHAPE_KEYS.createMany),
-  createManyAndReturn: new Set(OPERATION_SHAPE_KEYS.createManyAndReturn),
-  update: new Set(OPERATION_SHAPE_KEYS.update),
-  updateMany: new Set(OPERATION_SHAPE_KEYS.updateMany),
-  updateManyAndReturn: new Set(OPERATION_SHAPE_KEYS.updateManyAndReturn),
-  upsert: new Set(OPERATION_SHAPE_KEYS.upsert),
-  delete: new Set(OPERATION_SHAPE_KEYS.delete),
-  deleteMany: new Set(OPERATION_SHAPE_KEYS.deleteMany),
-}
-
-export interface MutationOperationSpec {
+interface MutationOperationSpec {
   bodyKeysBase: readonly string[]
   bodyKeysProjection: readonly string[]
   shapeKeysBase: readonly string[]
@@ -55,7 +43,7 @@ export interface MutationOperationSpec {
   supportsProjection: boolean
 }
 
-export const MUTATION_OPERATION_SPECS: Record<string, MutationOperationSpec> = {
+const MUTATION_OPERATION_SPECS: Record<string, MutationOperationSpec> = {
   create: {
     bodyKeysBase: ['data'],
     bodyKeysProjection: ['data', 'select', 'include'],

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type {
+  FieldMeta,
   TypeMap,
   EnumMap,
   NestedArgs,
@@ -111,6 +112,187 @@ function buildRelationWhere(
   return { schema, forced }
 }
 
+type CountSelectConfig = Record<string, true | Record<string, unknown>>
+
+function readCountSelect(
+  model: string,
+  config: true | Record<string, unknown>,
+): CountSelectConfig {
+  if (!isPlainObject(config) || !('select' in config)) {
+    throw new ShapeError(
+      `Invalid _count config on model "${model}". Expected true or { select: { ... } }`,
+    )
+  }
+
+  assertAllowedKeys(
+    config,
+    new Set(['select']),
+    (key) =>
+      `Unknown key "${key}" in _count config on model "${model}". Only "select" is allowed.`,
+  )
+
+  if (!isPlainObject(config.select)) {
+    throw new ShapeError(
+      `Invalid _count.select on model "${model}". Expected a plain object with relation field keys.`,
+    )
+  }
+
+  const selectObj = config.select as CountSelectConfig
+
+  if (Object.keys(selectObj).length === 0) {
+    throw new ShapeError(
+      `Empty _count.select on model "${model}". Define at least one relation field.`,
+    )
+  }
+
+  return selectObj
+}
+
+function assertCountRelationField(
+  model: string,
+  fieldName: string,
+  fieldMeta: FieldMeta | undefined,
+): FieldMeta {
+  if (!fieldMeta)
+    throw new ShapeError(
+      `Unknown field "${fieldName}" on model "${model}" in _count.select`,
+    )
+  if (!fieldMeta.isRelation)
+    throw new ShapeError(
+      `Field "${fieldName}" is not a relation on model "${model}" in _count.select`,
+    )
+  if (!fieldMeta.isList)
+    throw new ShapeError(
+      `Field "${fieldName}" is a to-one relation on model "${model}" in _count.select. Only to-many relations support _count.`,
+    )
+
+  return fieldMeta
+}
+
+function buildCountEntry(
+  model: string,
+  fieldName: string,
+  fieldMeta: FieldMeta,
+  fieldConfig: true | Record<string, unknown>,
+  buildWhereSchema: ProjectionDeps['buildWhereSchema'],
+): { schema: z.ZodTypeAny; forced?: WhereForced } {
+  if (fieldConfig === true) {
+    return { schema: z.literal(true).optional() }
+  }
+
+  if (!isPlainObject(fieldConfig)) {
+    throw new ShapeError(
+      `Invalid config for _count.select.${fieldName} on model "${model}". Expected true or { where: { ... } }`,
+    )
+  }
+
+  if (Object.keys(fieldConfig).length === 0) {
+    throw new ShapeError(
+      `Empty config for _count.select.${fieldName} on model "${model}". Use true or { where: { ... } }.`,
+    )
+  }
+
+  assertAllowedKeys(
+    fieldConfig,
+    KNOWN_COUNT_SELECT_ENTRY_KEYS,
+    (key) =>
+      `Unknown key "${key}" in _count.select.${fieldName} on model "${model}". Allowed: ${[...KNOWN_COUNT_SELECT_ENTRY_KEYS].join(', ')}`,
+  )
+
+  if (!fieldConfig.where) {
+    return { schema: z.literal(true).optional() }
+  }
+
+  const { schema: whereSchema, forced } = buildRelationWhere(
+    fieldMeta.type,
+    fieldConfig.where as Record<string, unknown>,
+    `_count.select.${fieldName} on model "${model}"`,
+    buildWhereSchema,
+  )
+  const nestedSchemas: Record<string, z.ZodTypeAny> = {}
+  if (whereSchema) nestedSchemas['where'] = whereSchema
+  const nestedObj = z.object(nestedSchemas).strict()
+
+  return {
+    schema: z.union([z.literal(true), nestedObj]).optional(),
+    forced: hasWhereForced(forced) ? forced : undefined,
+  }
+}
+
+function assertProjectionLimits(
+  mode: ProjectionMode,
+  model: string,
+  projectionConfig: Record<string, true | NestedArgs>,
+  currentDepth: number,
+): void {
+  if (currentDepth > MAX_PROJECTION_DEPTH) {
+    throw new ShapeError(
+      `${mode === 'include' ? 'Include' : 'Select'} schema for model "${model}" exceeds maximum nesting depth (${MAX_PROJECTION_DEPTH}). Check for circular relation references in the shape.`,
+    )
+  }
+
+  if (Object.keys(projectionConfig).length === 0) {
+    throw new ShapeError(
+      `Empty ${mode} config on model "${model}". Define at least one ${mode === 'include' ? 'relation' : 'field'}.`,
+    )
+  }
+}
+
+function resolveProjectionField(
+  mode: ProjectionMode,
+  model: string,
+  fieldName: string,
+  fieldMeta: FieldMeta | undefined,
+): FieldMeta {
+  if (!fieldMeta)
+    throw new ShapeError(`Unknown field "${fieldName}" on model "${model}"`)
+
+  if (mode === 'include' && !fieldMeta.isRelation) {
+    throw new ShapeError(
+      `Field "${fieldName}" is not a relation on model "${model}"`,
+    )
+  }
+
+  return fieldMeta
+}
+
+function assertNestedArgsConfig(
+  mode: ProjectionMode,
+  model: string,
+  fieldName: string,
+  fieldMeta: FieldMeta,
+  config: NestedArgs,
+  contextLabel: string,
+): void {
+  const allowedNestedKeys = KNOWN_NESTED_KEYS[mode]
+
+  assertAllowedKeys(
+    config,
+    allowedNestedKeys,
+    (key) =>
+      `Unknown key "${key}" in ${contextLabel}. Allowed: ${[...allowedNestedKeys].join(', ')}`,
+  )
+
+  if (config.select && config.include) {
+    throw new ShapeError(
+      `Nested ${mode} for "${fieldName}" cannot define both "select" and "include".`,
+    )
+  }
+
+  if (
+    !fieldMeta.isList &&
+    (config.where ||
+      config.orderBy ||
+      config.cursor ||
+      config.take ||
+      config.skip)
+  ) {
+    throw new ShapeError(
+      `Relation "${fieldName}" on model "${model}" is to-one. Only "select" and "include" are supported for to-one nested reads, not where/orderBy/cursor/take/skip.`,
+    )
+  }
+}
+
 export function createProjectionBuilder(
   typeMap: TypeMap,
   _enumMap: EnumMap,
@@ -130,99 +312,27 @@ export function createProjectionBuilder(
       return { schema: z.literal(true).optional(), forcedCountWhere: {} }
     }
 
-    if (!isPlainObject(config) || !('select' in config)) {
-      throw new ShapeError(
-        `Invalid _count config on model "${model}". Expected true or { select: { ... } }`,
-      )
-    }
-
-    assertAllowedKeys(
-      config,
-      new Set(['select']),
-      (key) =>
-        `Unknown key "${key}" in _count config on model "${model}". Only "select" is allowed.`,
-    )
-
-    if (!isPlainObject(config.select)) {
-      throw new ShapeError(
-        `Invalid _count.select on model "${model}". Expected a plain object with relation field keys.`,
-      )
-    }
-
-    const selectObj = config.select as Record<
-      string,
-      true | Record<string, unknown>
-    >
-
-    if (Object.keys(selectObj).length === 0) {
-      throw new ShapeError(
-        `Empty _count.select on model "${model}". Define at least one relation field.`,
-      )
-    }
+    const selectObj = readCountSelect(model, config)
 
     const countSelectFields: Record<string, z.ZodTypeAny> = {}
     const forcedCountWhere: Record<string, WhereForced> = {}
 
     for (const [fieldName, fieldConfig] of Object.entries(selectObj)) {
-      const fieldMeta = modelFields[fieldName]
-      if (!fieldMeta)
-        throw new ShapeError(
-          `Unknown field "${fieldName}" on model "${model}" in _count.select`,
-        )
-      if (!fieldMeta.isRelation)
-        throw new ShapeError(
-          `Field "${fieldName}" is not a relation on model "${model}" in _count.select`,
-        )
-      if (!fieldMeta.isList)
-        throw new ShapeError(
-          `Field "${fieldName}" is a to-one relation on model "${model}" in _count.select. Only to-many relations support _count.`,
-        )
-
-      if (fieldConfig === true) {
-        countSelectFields[fieldName] = z.literal(true).optional()
-        continue
-      }
-
-      if (!isPlainObject(fieldConfig)) {
-        throw new ShapeError(
-          `Invalid config for _count.select.${fieldName} on model "${model}". Expected true or { where: { ... } }`,
-        )
-      }
-
-      if (Object.keys(fieldConfig).length === 0) {
-        throw new ShapeError(
-          `Empty config for _count.select.${fieldName} on model "${model}". Use true or { where: { ... } }.`,
-        )
-      }
-
-      assertAllowedKeys(
+      const fieldMeta = assertCountRelationField(
+        model,
+        fieldName,
+        modelFields[fieldName],
+      )
+      const entry = buildCountEntry(
+        model,
+        fieldName,
+        fieldMeta,
         fieldConfig,
-        KNOWN_COUNT_SELECT_ENTRY_KEYS,
-        (key) =>
-          `Unknown key "${key}" in _count.select.${fieldName} on model "${model}". Allowed: ${[...KNOWN_COUNT_SELECT_ENTRY_KEYS].join(', ')}`,
+        deps.buildWhereSchema,
       )
 
-      if (fieldConfig.where) {
-        const relatedType = fieldMeta.type
-        const { schema: whereSchema, forced } = buildRelationWhere(
-          relatedType,
-          fieldConfig.where as Record<string, unknown>,
-          `_count.select.${fieldName} on model "${model}"`,
-          deps.buildWhereSchema,
-        )
-        const nestedSchemas: Record<string, z.ZodTypeAny> = {}
-        if (whereSchema) nestedSchemas['where'] = whereSchema
-        const nestedObj = z.object(nestedSchemas).strict()
-        countSelectFields[fieldName] = z
-          .union([z.literal(true), nestedObj])
-          .optional()
-
-        if (hasWhereForced(forced)) {
-          forcedCountWhere[fieldName] = forced
-        }
-      } else {
-        countSelectFields[fieldName] = z.literal(true).optional()
-      }
+      countSelectFields[fieldName] = entry.schema
+      if (entry.forced) forcedCountWhere[fieldName] = entry.forced
     }
 
     const selectSchema = strictObjectRequiringOne(
@@ -233,6 +343,61 @@ export function createProjectionBuilder(
     return {
       schema: z.object({ select: selectSchema }).strict().optional(),
       forcedCountWhere,
+    }
+  }
+
+  function applyNestedProjection(
+    mode: ProjectionMode,
+    relatedType: string,
+    projectionConfig: Record<string, true | NestedArgs>,
+    depth: number,
+    nestedSchemas: Record<string, z.ZodTypeAny>,
+    relForced: ForcedTree,
+  ): void {
+    const nested = buildProjectionSchema(
+      mode,
+      relatedType,
+      projectionConfig,
+      depth + 1,
+    )
+    nestedSchemas[mode] = nested.schema
+    if (Object.keys(nested.forcedTree).length > 0)
+      relForced[mode] = nested.forcedTree
+    if (Object.keys(nested.forcedCountWhere).length > 0) {
+      relForced._countWhere = nested.forcedCountWhere
+      relForced._countWherePlacement = mode
+    }
+  }
+
+  function applyNestedListArgs(
+    relatedType: string,
+    config: NestedArgs,
+    context: string,
+    nestedSchemas: Record<string, z.ZodTypeAny>,
+  ): void {
+    if (config.orderBy) {
+      nestedSchemas['orderBy'] = deps.buildOrderBySchema(
+        relatedType,
+        config.orderBy,
+      )
+    }
+
+    if (config.cursor) {
+      nestedSchemas['cursor'] = deps.buildCursorSchema(
+        relatedType,
+        config.cursor,
+      )
+    }
+
+    if ('take' in config && config.take !== undefined) {
+      nestedSchemas['take'] = deps.buildTakeSchema(config.take)
+    }
+
+    if ('skip' in config && config.skip !== undefined) {
+      if (config.skip !== true) {
+        throw new ShapeError(`Nested "skip" in ${context} must be true`)
+      }
+      nestedSchemas['skip'] = z.number().int().min(0).optional()
     }
   }
 
@@ -260,65 +425,76 @@ export function createProjectionBuilder(
     }
 
     if (config.include) {
-      const nested = buildProjectionSchema(
+      applyNestedProjection(
         'include',
         relatedType,
         config.include,
-        depth + 1,
+        depth,
+        nestedSchemas,
+        relForced,
       )
-      nestedSchemas['include'] = nested.schema
-      if (Object.keys(nested.forcedTree).length > 0)
-        relForced.include = nested.forcedTree
-      if (Object.keys(nested.forcedCountWhere).length > 0) {
-        relForced._countWhere = nested.forcedCountWhere
-        relForced._countWherePlacement = 'include'
-      }
     }
 
     if (config.select) {
-      const nested = buildProjectionSchema(
+      applyNestedProjection(
         'select',
         relatedType,
         config.select,
-        depth + 1,
-      )
-      nestedSchemas['select'] = nested.schema
-      if (Object.keys(nested.forcedTree).length > 0)
-        relForced.select = nested.forcedTree
-      if (Object.keys(nested.forcedCountWhere).length > 0) {
-        relForced._countWhere = nested.forcedCountWhere
-        relForced._countWherePlacement = 'select'
-      }
-    }
-
-    if (config.orderBy) {
-      nestedSchemas['orderBy'] = deps.buildOrderBySchema(
-        relatedType,
-        config.orderBy,
+        depth,
+        nestedSchemas,
+        relForced,
       )
     }
 
-    if (config.cursor) {
-      nestedSchemas['cursor'] = deps.buildCursorSchema(
-        relatedType,
-        config.cursor,
-      )
-    }
-
-    if ('take' in config && config.take !== undefined) {
-      nestedSchemas['take'] = deps.buildTakeSchema(config.take)
-    }
-
-    if ('skip' in config && config.skip !== undefined) {
-      if (config.skip !== true) {
-        throw new ShapeError(
-          `Nested "skip" in ${context} must be true`,
-        )
-      }
-      nestedSchemas['skip'] = z.number().int().min(0).optional()
-    }
+    applyNestedListArgs(relatedType, config, context, nestedSchemas)
 
     return { nestedSchemas, relForced }
+  }
+
+  function buildProjectionEntry(
+    mode: ProjectionMode,
+    model: string,
+    fieldName: string,
+    fieldMeta: FieldMeta,
+    config: true | NestedArgs,
+    currentDepth: number,
+  ): { schema: z.ZodTypeAny; forced?: ForcedTree } {
+    if (config === true) {
+      return { schema: z.literal(true).optional() }
+    }
+
+    if (mode === 'select' && !fieldMeta.isRelation) {
+      throw new ShapeError(
+        `Nested select args only valid for relations, not scalar "${fieldName}" on model "${model}"`,
+      )
+    }
+
+    const contextLabel = `nested ${mode} for "${fieldName}" on model "${model}"`
+
+    assertNestedArgsConfig(
+      mode,
+      model,
+      fieldName,
+      fieldMeta,
+      config,
+      contextLabel,
+    )
+
+    const { nestedSchemas, relForced } = buildNestedRelSchemas(
+      fieldMeta.type,
+      config,
+      currentDepth,
+      contextLabel,
+    )
+    const nestedObj = z.object(nestedSchemas).strict()
+
+    return {
+      schema: wrapRelationSchema(
+        nestedObj,
+        buildRelationArgsSkeleton(config),
+      ).optional(),
+      forced: Object.keys(relForced).length > 0 ? relForced : undefined,
+    }
   }
 
   function buildProjectionSchema(
@@ -328,22 +504,11 @@ export function createProjectionBuilder(
     depth?: number,
   ): BuiltProjectionResult {
     const currentDepth = depth ?? 0
-    if (currentDepth > MAX_PROJECTION_DEPTH) {
-      throw new ShapeError(
-        `${mode === 'include' ? 'Include' : 'Select'} schema for model "${model}" exceeds maximum nesting depth (${MAX_PROJECTION_DEPTH}). Check for circular relation references in the shape.`,
-      )
-    }
-
-    if (Object.keys(projectionConfig).length === 0) {
-      throw new ShapeError(
-        `Empty ${mode} config on model "${model}". Define at least one ${mode === 'include' ? 'relation' : 'field'}.`,
-      )
-    }
+    assertProjectionLimits(mode, model, projectionConfig, currentDepth)
 
     const modelFields = typeMap[model]
     if (!modelFields) throw new ShapeError(`Unknown model: ${model}`)
 
-    const allowedNestedKeys = KNOWN_NESTED_KEYS[mode]
     const fieldSchemas: Record<string, z.ZodTypeAny> = {}
     const forcedTree: Record<string, ForcedTree> = {}
     let topLevelForcedCountWhere: Record<string, WhereForced> = {}
@@ -359,73 +524,23 @@ export function createProjectionBuilder(
         continue
       }
 
-      const fieldMeta = modelFields[fieldName]
-      if (!fieldMeta)
-        throw new ShapeError(
-          `Unknown field "${fieldName}" on model "${model}"`,
-        )
-
-      if (mode === 'include' && !fieldMeta.isRelation) {
-        throw new ShapeError(
-          `Field "${fieldName}" is not a relation on model "${model}"`,
-        )
-      }
-
-      if (config === true) {
-        fieldSchemas[fieldName] = z.literal(true).optional()
-        continue
-      }
-
-      if (mode === 'select' && !fieldMeta.isRelation) {
-        throw new ShapeError(
-          `Nested select args only valid for relations, not scalar "${fieldName}" on model "${model}"`,
-        )
-      }
-
-      const contextLabel = `nested ${mode} for "${fieldName}" on model "${model}"`
-
-      assertAllowedKeys(
-        config,
-        allowedNestedKeys,
-        (key) =>
-          `Unknown key "${key}" in ${contextLabel}. Allowed: ${[...allowedNestedKeys].join(', ')}`,
+      const fieldMeta = resolveProjectionField(
+        mode,
+        model,
+        fieldName,
+        modelFields[fieldName],
       )
-
-      if (config.select && config.include) {
-        throw new ShapeError(
-          `Nested ${mode} for "${fieldName}" cannot define both "select" and "include".`,
-        )
-      }
-
-      if (!fieldMeta.isList) {
-        if (
-          config.where ||
-          config.orderBy ||
-          config.cursor ||
-          config.take ||
-          config.skip
-        ) {
-          throw new ShapeError(
-            `Relation "${fieldName}" on model "${model}" is to-one. Only "select" and "include" are supported for to-one nested reads, not where/orderBy/cursor/take/skip.`,
-          )
-        }
-      }
-
-      const { nestedSchemas, relForced } = buildNestedRelSchemas(
-        fieldMeta.type,
+      const entry = buildProjectionEntry(
+        mode,
+        model,
+        fieldName,
+        fieldMeta,
         config,
         currentDepth,
-        contextLabel,
       )
-      const nestedObj = z.object(nestedSchemas).strict()
 
-      fieldSchemas[fieldName] = wrapRelationSchema(
-        nestedObj,
-        buildRelationArgsSkeleton(config),
-      ).optional()
-
-      if (Object.keys(relForced).length > 0)
-        forcedTree[fieldName] = relForced
+      fieldSchemas[fieldName] = entry.schema
+      if (entry.forced) forcedTree[fieldName] = entry.forced
     }
 
     const schema =

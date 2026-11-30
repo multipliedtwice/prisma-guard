@@ -22,41 +22,33 @@ export type GuardVariantResolution =
       matches?: readonly string[]
     }
 
+function segmentMatches(pattern: string, actual: string): boolean {
+  if (pattern.startsWith(':')) {
+    // A `:param` placeholder must match a non-empty segment; an empty
+    // segment (e.g. caller "org/") is not a valid parameter value.
+    return actual.length !== 0
+  }
+  return pattern === actual
+}
+
+function patternMatchesCaller(
+  pattern: string,
+  callerParts: readonly string[],
+): boolean {
+  if (!pattern.includes(':')) return false
+  const patternParts = pattern.split('/')
+  if (patternParts.length !== callerParts.length) return false
+  return patternParts.every((part, index) =>
+    segmentMatches(part, callerParts[index]),
+  )
+}
+
 function matchVariantPatterns(
   keys: readonly string[],
   caller: string,
 ): string[] {
   const callerParts = caller.split('/')
-  const matches: string[] = []
-
-  for (const pattern of keys) {
-    if (!pattern.includes(':')) continue
-
-    const patternParts = pattern.split('/')
-    if (patternParts.length !== callerParts.length) continue
-
-    let matchesCaller = true
-
-    for (let index = 0; index < patternParts.length; index++) {
-      if (patternParts[index].startsWith(':')) {
-        // A `:param` placeholder must match a non-empty segment; an empty
-        // segment (e.g. caller "org/") is not a valid parameter value.
-        if (callerParts[index].length === 0) {
-          matchesCaller = false
-          break
-        }
-        continue
-      }
-      if (patternParts[index] !== callerParts[index]) {
-        matchesCaller = false
-        break
-      }
-    }
-
-    if (matchesCaller) matches.push(pattern)
-  }
-
-  return matches
+  return keys.filter((pattern) => patternMatchesCaller(pattern, callerParts))
 }
 
 export function resolveGuardVariantKey(

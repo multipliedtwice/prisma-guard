@@ -26,6 +26,16 @@ import { buildDirectScalarSchema } from './direct-scalar-schema.js'
 
 const UNSUPPORTED_BY_TYPES = new Set(['Json', 'Bytes'])
 
+function assertPositiveInteger(value: number, label: string): void {
+  if (!Number.isFinite(value) || !Number.isInteger(value)) {
+    throw new ShapeError(`${label} must be a finite integer, got ${value}`)
+  }
+
+  if (value <= 0) {
+    throw new ShapeError(`${label} must be a positive integer`)
+  }
+}
+
 export function createArgsBuilder(
   typeMap: TypeMap,
   enumMap: EnumMap,
@@ -64,6 +74,74 @@ export function createArgsBuilder(
       )
   }
 
+  function buildToManyOrderBySchema(
+    fieldName: string,
+    config: Record<string, unknown>,
+  ): z.ZodTypeAny {
+    const configKeys = Object.keys(config)
+
+    if (!configKeys.includes('_count')) {
+      throw new ShapeError(
+        `To-many relation orderBy "${fieldName}" only supports _count`,
+      )
+    }
+
+    const extraKeys = configKeys.filter((k) => k !== '_count')
+    if (extraKeys.length > 0) {
+      throw new ShapeError(
+        `To-many relation orderBy "${fieldName}" only supports _count. Unexpected keys: ${extraKeys.join(', ')}`,
+      )
+    }
+
+    if (config._count !== true) {
+      throw new ShapeError(
+        `orderBy relation aggregate "${fieldName}._count" must be true`,
+      )
+    }
+
+    return z
+      .object({
+        _count: sortEnum.optional(),
+      })
+      .strict()
+      .optional()
+  }
+
+  function buildOrderByFieldSchema(
+    model: string,
+    fieldName: string,
+    config: OrderByFieldConfig,
+    modelFields: TypeMap[string],
+  ): z.ZodTypeAny {
+    const fieldMeta = modelFields[fieldName]
+    if (!fieldMeta)
+      throw new ShapeError(`Unknown field "${fieldName}" on model "${model}"`)
+
+    if (config === true) {
+      validateScalarOrderByField(fieldName, model, modelFields)
+      return scalarOrderSchema.optional()
+    }
+
+    if (!isPlainObject(config)) {
+      throw new ShapeError(
+        `orderBy config for "${fieldName}" on model "${model}" must be true or a relation config object`,
+      )
+    }
+
+    if (!fieldMeta.isRelation) {
+      throw new ShapeError(
+        `orderBy config for scalar field "${model}.${fieldName}" must be true. Operator objects are not valid in orderBy.`,
+      )
+    }
+
+    if (fieldMeta.isList) return buildToManyOrderBySchema(fieldName, config)
+
+    return buildOrderBySchema(
+      fieldMeta.type,
+      config as Record<string, OrderByFieldConfig>,
+    )
+  }
+
   function buildOrderBySchema(
     model: string,
     orderByConfig: Record<string, OrderByFieldConfig>,
@@ -86,66 +164,12 @@ export function createArgsBuilder(
     const fieldSchemas: Record<string, z.ZodTypeAny> = {}
 
     for (const [fieldName, config] of Object.entries(orderByConfig)) {
-      const fieldMeta = modelFields[fieldName]
-      if (!fieldMeta)
-        throw new ShapeError(
-          `Unknown field "${fieldName}" on model "${model}"`,
-        )
-
-      if (config === true) {
-        validateScalarOrderByField(fieldName, model, modelFields)
-        fieldSchemas[fieldName] = scalarOrderSchema.optional()
-        continue
-      }
-
-      if (!isPlainObject(config)) {
-        throw new ShapeError(
-          `orderBy config for "${fieldName}" on model "${model}" must be true or a relation config object`,
-        )
-      }
-
-      if (!fieldMeta.isRelation) {
-        throw new ShapeError(
-          `orderBy config for scalar field "${model}.${fieldName}" must be true. Operator objects are not valid in orderBy.`,
-        )
-      }
-
-      if (fieldMeta.isList) {
-        const configKeys = Object.keys(config)
-
-        if (!configKeys.includes('_count')) {
-          throw new ShapeError(
-            `To-many relation orderBy "${fieldName}" only supports _count`,
-          )
-        }
-
-        const extraKeys = configKeys.filter((k) => k !== '_count')
-        if (extraKeys.length > 0) {
-          throw new ShapeError(
-            `To-many relation orderBy "${fieldName}" only supports _count. Unexpected keys: ${extraKeys.join(', ')}`,
-          )
-        }
-
-        if (config._count !== true) {
-          throw new ShapeError(
-            `orderBy relation aggregate "${fieldName}._count" must be true`,
-          )
-        }
-
-        fieldSchemas[fieldName] = z
-          .object({
-            _count: sortEnum.optional(),
-          })
-          .strict()
-          .optional()
-        continue
-      }
-
-      const nested = buildOrderBySchema(
-        fieldMeta.type,
-        config as Record<string, OrderByFieldConfig>,
+      fieldSchemas[fieldName] = buildOrderByFieldSchema(
+        model,
+        fieldName,
+        config,
+        modelFields,
       )
-      fieldSchemas[fieldName] = nested
     }
 
     const singleSchema = strictObjectRequiringOne(
@@ -160,13 +184,7 @@ export function createArgsBuilder(
     config: number | { max: number; default?: number },
   ): z.ZodTypeAny {
     if (typeof config === 'number') {
-      if (!Number.isFinite(config) || !Number.isInteger(config)) {
-        throw new ShapeError(`take must be a finite integer, got ${config}`)
-      }
-
-      if (config <= 0) {
-        throw new ShapeError('take must be a positive integer')
-      }
+      assertPositiveInteger(config, 'take')
 
       return z.number().int().min(1).max(config).default(config)
     }
@@ -175,29 +193,10 @@ export function createArgsBuilder(
       throw new ShapeError('take config must be a number or { max, default? }')
     }
 
-    if (!Number.isFinite(config.max) || !Number.isInteger(config.max)) {
-      throw new ShapeError(
-        `take.max must be a finite integer, got ${config.max}`,
-      )
-    }
-
-    if (config.max <= 0) {
-      throw new ShapeError('take.max must be a positive integer')
-    }
+    assertPositiveInteger(config.max, 'take.max')
 
     if (config.default !== undefined) {
-      if (
-        !Number.isFinite(config.default) ||
-        !Number.isInteger(config.default)
-      ) {
-        throw new ShapeError(
-          `take.default must be a finite integer, got ${config.default}`,
-        )
-      }
-
-      if (config.default <= 0) {
-        throw new ShapeError('take.default must be a positive integer')
-      }
+      assertPositiveInteger(config.default, 'take.default')
 
       if (config.default > config.max) {
         throw new ShapeError('take.default cannot exceed take.max')

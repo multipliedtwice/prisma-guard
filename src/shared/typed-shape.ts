@@ -31,8 +31,6 @@ export type ShapeDepth = 0 | 1 | 2 | 3
 export type DecDepth<D extends ShapeDepth> =
   D extends 3 ? 2 : D extends 2 ? 1 : D extends 1 ? 0 : 0
 
-export type ModelName<TM extends TypeMapConst> = keyof TM & string
-
 export type AllFields<TM extends TypeMapConst, M extends keyof TM> =
   keyof TM[M] & string
 
@@ -63,7 +61,7 @@ export type WritableScalarFields<TM extends TypeMapConst, M extends keyof TM> = 
 export type WritableFields<TM extends TypeMapConst, M extends keyof TM> =
   WritableScalarFields<TM, M> | RelationFields<TM, M>
 
-export type UniqueFields<TM extends TypeMapConst, M extends keyof TM> = {
+type UniqueFields<TM extends TypeMapConst, M extends keyof TM> = {
   [K in keyof TM[M]]: TM[M][K]['isUnique'] extends true
     ? K
     : TM[M][K]['isId'] extends true
@@ -134,7 +132,7 @@ type UniqueScalarValue<F extends FieldMetaConst> =
                     ? Uint8Array | string
                     : string | number | bigint | boolean | Date | Uint8Array
 
-export type TypedUniqueWhereValue<F extends FieldMetaConst> =
+type TypedUniqueWhereValue<F extends FieldMetaConst> =
   | true
   | UniqueScalarValue<F>
   | ForcedShapeValue<UniqueScalarValue<F>>
@@ -288,7 +286,7 @@ export type TypedCountSelect<TM extends TypeMapConst, M extends keyof TM> =
 export type TypedCountField<TM extends TypeMapConst, M extends keyof TM> =
   true | Partial<Record<ScalarFields<TM, M> | '_all', true>>
 
-export interface TypedRelationWriteConfig {
+interface TypedRelationWriteConfig {
   connect?: unknown
   connectOrCreate?: unknown
   create?: unknown

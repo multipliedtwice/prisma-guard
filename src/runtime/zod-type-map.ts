@@ -122,7 +122,7 @@ export function createBaseType(
   return base
 }
 
-export function createScalarListOperatorSchema(
+function createScalarListOperatorSchema(
   fieldMeta: FieldMeta,
   operator: string,
   enumMap: EnumMap,
@@ -230,6 +230,120 @@ function buildNotOperator(
   return buildNotFilterSchema(fieldMeta, scalarSchema, enumMap, scalarBase)
 }
 
+function throwUnsupportedOperator(
+  fieldMeta: FieldMeta,
+  operator: string,
+  allowedOps: string[],
+): never {
+  if (fieldMeta.isList) {
+    throw new ShapeError(
+      `Operator "${operator}" not supported for scalar list fields`,
+    )
+  }
+
+  if (fieldMeta.isEnum) {
+    throw new ShapeError(`Operator "${operator}" not supported for enum fields`)
+  }
+
+  if (fieldMeta.type === 'Bytes' && allowedOps.length === 0) {
+    throw new ShapeError(
+      `Type "${fieldMeta.type}" does not support filter operators`,
+    )
+  }
+
+  throw new ShapeError(
+    `Operator "${operator}" not supported for type "${fieldMeta.type}"`,
+  )
+}
+
+function arrayOfNullable(
+  fieldMeta: FieldMeta,
+  base: z.ZodTypeAny,
+): z.ZodTypeAny {
+  return z.preprocess(
+    coerceToArray,
+    z.array(nullableIfOptional(fieldMeta, base)),
+  )
+}
+
+function createEqualsOrNotSchema(
+  fieldMeta: FieldMeta,
+  operator: string,
+  base: z.ZodTypeAny,
+  enumMap: EnumMap,
+  scalarBase: ScalarBaseMap,
+): z.ZodTypeAny | undefined {
+  if (operator === 'equals') return nullableIfOptional(fieldMeta, base)
+  if (operator === 'not') {
+    return buildNotOperator(fieldMeta, base, enumMap, scalarBase)
+  }
+  return undefined
+}
+
+function createEnumOperatorSchema(
+  fieldMeta: FieldMeta,
+  operator: string,
+  enumMap: EnumMap,
+  scalarBase: ScalarBaseMap,
+): z.ZodTypeAny {
+  const values = enumMap[fieldMeta.type]
+
+  if (!values || values.length === 0) {
+    throw new ShapeError(`Unknown enum: ${fieldMeta.type}`)
+  }
+
+  const enumSchema = z.enum(values as unknown as [string, ...string[]])
+  return (
+    createEqualsOrNotSchema(
+      fieldMeta,
+      operator,
+      enumSchema,
+      enumMap,
+      scalarBase,
+    ) ?? arrayOfNullable(fieldMeta, enumSchema)
+  )
+}
+
+function createJsonFieldOperatorSchema(
+  fieldMeta: FieldMeta,
+  operator: string,
+  enumMap: EnumMap,
+  scalarBase: ScalarBaseMap,
+): z.ZodTypeAny {
+  if (operator === 'not') {
+    return buildNotOperator(fieldMeta, z.unknown(), enumMap, scalarBase)
+  }
+
+  return createJsonOperatorSchema(fieldMeta, operator)
+}
+
+function createScalarOperatorSchema(
+  fieldMeta: FieldMeta,
+  operator: string,
+  enumMap: EnumMap,
+  scalarBase: ScalarBaseMap,
+): z.ZodTypeAny {
+  const factory = scalarBase[fieldMeta.type]
+
+  if (!factory) {
+    throw new ShapeError(`Unknown scalar type: ${fieldMeta.type}`)
+  }
+
+  const coerced = wrapWithInputCoercion(fieldMeta.type, false, factory())
+  const handled = createEqualsOrNotSchema(
+    fieldMeta,
+    operator,
+    coerced,
+    enumMap,
+    scalarBase,
+  )
+  if (handled) return handled
+  if (operator === 'in' || operator === 'notIn') {
+    return arrayOfNullable(fieldMeta, coerced)
+  }
+  return coerced
+}
+
 export function createOperatorSchema(
   fieldMeta: FieldMeta,
   operator: string,
@@ -239,27 +353,7 @@ export function createOperatorSchema(
   const allowedOps = getSupportedOperators(fieldMeta)
 
   if (!allowedOps.includes(operator)) {
-    if (fieldMeta.isList) {
-      throw new ShapeError(
-        `Operator "${operator}" not supported for scalar list fields`,
-      )
-    }
-
-    if (fieldMeta.isEnum) {
-      throw new ShapeError(
-        `Operator "${operator}" not supported for enum fields`,
-      )
-    }
-
-    if (fieldMeta.type === 'Bytes' && allowedOps.length === 0) {
-      throw new ShapeError(
-        `Type "${fieldMeta.type}" does not support filter operators`,
-      )
-    }
-
-    throw new ShapeError(
-      `Operator "${operator}" not supported for type "${fieldMeta.type}"`,
-    )
+    throwUnsupportedOperator(fieldMeta, operator, allowedOps)
   }
 
   if (fieldMeta.isList) {
@@ -272,55 +366,17 @@ export function createOperatorSchema(
   }
 
   if (fieldMeta.isEnum) {
-    const values = enumMap[fieldMeta.type]
-
-    if (!values || values.length === 0) {
-      throw new ShapeError(`Unknown enum: ${fieldMeta.type}`)
-    }
-
-    const enumSchema = z.enum(values as unknown as [string, ...string[]])
-
-    if (operator === 'equals') {
-      return nullableIfOptional(fieldMeta, enumSchema)
-    }
-
-    if (operator === 'not') {
-      return buildNotOperator(fieldMeta, enumSchema, enumMap, scalarBase)
-    }
-
-    const itemSchema = nullableIfOptional(fieldMeta, enumSchema)
-    return z.preprocess(coerceToArray, z.array(itemSchema))
+    return createEnumOperatorSchema(fieldMeta, operator, enumMap, scalarBase)
   }
 
   if (fieldMeta.type === 'Json') {
-    if (operator === 'not') {
-      return buildNotOperator(fieldMeta, z.unknown(), enumMap, scalarBase)
-    }
-
-    return createJsonOperatorSchema(fieldMeta, operator)
+    return createJsonFieldOperatorSchema(
+      fieldMeta,
+      operator,
+      enumMap,
+      scalarBase,
+    )
   }
 
-  const factory = scalarBase[fieldMeta.type]
-
-  if (!factory) {
-    throw new ShapeError(`Unknown scalar type: ${fieldMeta.type}`)
-  }
-
-  const scalar = factory()
-  const coerced = wrapWithInputCoercion(fieldMeta.type, false, scalar)
-
-  if (operator === 'equals') {
-    return nullableIfOptional(fieldMeta, coerced)
-  }
-
-  if (operator === 'not') {
-    return buildNotOperator(fieldMeta, coerced, enumMap, scalarBase)
-  }
-
-  if (operator === 'in' || operator === 'notIn') {
-    const itemSchema = nullableIfOptional(fieldMeta, coerced)
-    return z.preprocess(coerceToArray, z.array(itemSchema))
-  }
-
-  return coerced
+  return createScalarOperatorSchema(fieldMeta, operator, enumMap, scalarBase)
 }

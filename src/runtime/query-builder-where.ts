@@ -55,44 +55,60 @@ function formatValue(value: unknown): string {
   return inspect(value, { depth: 3, breakLength: Infinity })
 }
 
+function assertNoOperatorConflict(
+  field: string,
+  existing: Record<string, unknown>,
+  ops: Record<string, unknown>,
+): void {
+  for (const [op, val] of Object.entries(ops)) {
+    if (!(op in existing)) continue
+
+    const existingVal = existing[op]
+    if (!deepEqual(existingVal, val)) {
+      throw new ShapeError(
+        `Conflicting forced where values for "${field}.${op}": ` +
+          `shape defines both ${formatValue(existingVal)} and ${formatValue(val)}`,
+      )
+    }
+  }
+}
+
+function mergeScalarCondition(
+  target: Record<string, unknown>,
+  field: string,
+  ops: unknown,
+): void {
+  const existing = target[field]
+
+  if (existing === undefined) {
+    target[field] = ops
+    return
+  }
+
+  if (field === 'NOT') {
+    const existingArr = Array.isArray(existing) ? existing : [existing]
+    const sourceArr = Array.isArray(ops) ? ops : [ops]
+    target[field] = [...existingArr, ...sourceArr]
+    return
+  }
+
+  if (isPlainObject(existing) && isPlainObject(ops)) {
+    assertNoOperatorConflict(field, existing, ops)
+    Object.assign(existing, ops)
+    return
+  }
+
+  if (!deepEqual(existing, ops)) {
+    throw new ShapeError(`Conflicting forced where values for "${field}"`)
+  }
+}
+
 function mergeScalarConditions(
   target: Record<string, unknown>,
   source: Record<string, unknown>,
 ): void {
   for (const [field, ops] of Object.entries(source)) {
-    const existing = target[field]
-
-    if (existing === undefined) {
-      target[field] = ops
-      continue
-    }
-
-    if (field === 'NOT') {
-      const existingArr = Array.isArray(existing) ? existing : [existing]
-      const sourceArr = Array.isArray(ops) ? ops : [ops]
-      target[field] = [...existingArr, ...sourceArr]
-      continue
-    }
-
-    if (isPlainObject(existing) && isPlainObject(ops)) {
-      for (const [op, val] of Object.entries(ops as Record<string, unknown>)) {
-        if (op in (existing as Record<string, unknown>)) {
-          const existingVal = (existing as Record<string, unknown>)[op]
-          if (!deepEqual(existingVal, val)) {
-            throw new ShapeError(
-              `Conflicting forced where values for "${field}.${op}": ` +
-                `shape defines both ${formatValue(existingVal)} and ${formatValue(val)}`,
-            )
-          }
-        }
-      }
-      Object.assign(existing, ops)
-      continue
-    }
-
-    if (!deepEqual(existing, ops)) {
-      throw new ShapeError(`Conflicting forced where values for "${field}"`)
-    }
+    mergeScalarCondition(target, field, ops)
   }
 }
 
@@ -128,12 +144,476 @@ function isModeCompatibleOp(fieldType: string, op: string): boolean {
   return false
 }
 
+function fillForcedPlaceholders(
+  whereConfig: Record<string, unknown>,
+  fieldSchemas: Record<string, z.ZodTypeAny>,
+  scalarConditions: Record<string, unknown>,
+  relationForced: Record<string, Record<string, WhereForced>>,
+): Set<string> {
+  const forcedOnlyKeys = new Set<string>()
+  for (const key of Object.keys(whereConfig)) {
+    if (COMBINATOR_KEYS.has(key)) continue
+    if (!(key in fieldSchemas)) {
+      forcedOnlyKeys.add(key)
+    }
+  }
+
+  for (const key of Object.keys(scalarConditions)) {
+    if (COMBINATOR_KEYS.has(key)) continue
+    if (!(key in fieldSchemas)) {
+      fieldSchemas[key] = z.object({}).strict().optional()
+    }
+  }
+
+  for (const key of Object.keys(relationForced)) {
+    if (!(key in fieldSchemas)) {
+      fieldSchemas[key] = z.object({}).strict().optional()
+    }
+  }
+
+  return forcedOnlyKeys
+}
+
+function buildCombinatorElementSchema(
+  key: string,
+  schema: z.ZodTypeAny,
+  forced: WhereForced,
+): z.ZodTypeAny {
+  if (hasWhereForced(forced)) return schema
+
+  return schema.refine(
+    (v: any) =>
+      v !== undefined &&
+      v !== null &&
+      Object.keys(v).some((k) => v[k] !== undefined),
+    { message: `"${key}" member must specify at least one condition` },
+  )
+}
+
+function buildCombinatorFieldSchema(
+  key: string,
+  elementSchema: z.ZodTypeAny,
+): z.ZodTypeAny {
+  if (key === 'NOT') {
+    return z
+      .union([
+        elementSchema,
+        z.preprocess(coerceToArray, z.array(elementSchema).min(1)),
+      ])
+      .optional()
+  }
+
+  return z
+    .preprocess(coerceToArray, z.array(elementSchema).min(1))
+    .optional()
+}
+
+function mergeCombinatorForced(
+  key: 'AND' | 'OR' | 'NOT',
+  forced: WhereForced,
+  parentConditions: Record<string, unknown>,
+  parentRelations: Record<string, Record<string, WhereForced>>,
+): void {
+  if (!hasWhereForced(forced)) return
+
+  if (key === 'AND' || key === 'OR') {
+    mergeScalarConditions(parentConditions, forced.conditions)
+    mergeRelationForcedMaps(parentRelations, forced.relations)
+    return
+  }
+
+  const notWhere = mergeWhereForced(undefined, forced)
+  if (Object.keys(notWhere).length === 0) return
+
+  const existing = parentConditions[key]
+  if (!existing) {
+    parentConditions[key] = notWhere
+    return
+  }
+
+  parentConditions[key] = Array.isArray(existing)
+    ? [...existing, notWhere]
+    : [existing, notWhere]
+}
+
+function assertRelationFilterValue(
+  key: string,
+  value: unknown,
+  model: string,
+  allowedOps: ReadonlySet<string>,
+): asserts value is Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    throw new ShapeError(
+      `Relation filter for "${key}" must be an object with operators (some, every, none, is, isNot)`,
+    )
+  }
+
+  if (Object.keys(value).length === 0) {
+    throw new ShapeError(
+      `Empty relation filter for "${key}" on model "${model}". Define at least one operator: ${[...allowedOps].join(', ')}`,
+    )
+  }
+}
+
+function assertRelationOpAllowed(
+  key: string,
+  op: string,
+  fieldMeta: FieldMeta,
+  allowedOps: ReadonlySet<string>,
+): void {
+  if (allowedOps.has(op)) return
+
+  const allowed = [...allowedOps].join(', ')
+  throw new ShapeError(
+    `Operator "${op}" not supported for ${fieldMeta.isList ? 'to-many' : 'to-one'} relation "${key}". Allowed: ${allowed}`,
+  )
+}
+
+function applyForcedNullOp(
+  parentConditions: Record<string, unknown>,
+  key: string,
+  op: string,
+): void {
+  if (!TO_ONE_RELATION_OPS.has(op)) {
+    throw new ShapeError(
+      `Null value for operator "${op}" is only valid on to-one relation operators (is, isNot), not on "${key}"`,
+    )
+  }
+  const existing = parentConditions[key]
+  if (existing && isPlainObject(existing)) {
+    existing[op] = null
+  } else {
+    parentConditions[key] = { [op]: null }
+  }
+}
+
+function refineRelationOpSchema(
+  key: string,
+  op: string,
+  schema: z.ZodTypeAny,
+  forced: WhereForced,
+): z.ZodTypeAny {
+  if (hasWhereForced(forced)) return schema
+
+  return schema.refine(
+    (v: any) => v === undefined || Object.keys(v).length > 0,
+    {
+      message: `Relation filter "${key}.${op}" requires at least one condition`,
+    },
+  )
+}
+
+function buildRelationOpObjectSchema(
+  key: string,
+  opSchemas: Record<string, z.ZodTypeAny>,
+  requireOne: boolean,
+): z.ZodTypeAny {
+  const clientOpKeys = Object.keys(opSchemas)
+  const opObjSchema = z.object(opSchemas).strict()
+
+  if (!requireOne) return opObjSchema.optional()
+
+  return opObjSchema
+    .refine(
+      (v) =>
+        clientOpKeys.some(
+          (k) => (v as Record<string, unknown>)[k] !== undefined,
+        ),
+      { message: `At least one relation operator required for "${key}"` },
+    )
+    .optional()
+}
+
+interface ScalarOpState {
+  opSchemas: Record<string, z.ZodTypeAny>
+  fieldForced: Record<string, unknown>
+  clientOpKeys: string[]
+  hasModeCompatibleOp: boolean
+  hasModeConfig: boolean
+  modeConfigValue: unknown
+}
+
+function assertScalarOpsPresent(
+  state: ScalarOpState,
+  model: string,
+  fieldName: string,
+): void {
+  if (state.clientOpKeys.length > 0) return
+  if (Object.keys(state.fieldForced).length > 0) return
+
+  if (state.hasModeConfig) {
+    throw new ShapeError(
+      `Where field "${fieldName}" on model "${model}" has "mode" but no operators. Add at least one compatible operator.`,
+    )
+  }
+  throw new ShapeError(
+    `Empty operator config for where field "${fieldName}" on model "${model}". Define at least one operator.`,
+  )
+}
+
+function parseForcedMode(
+  model: string,
+  fieldName: string,
+  modeConfigValue: unknown,
+): unknown {
+  const actualModeValue = isForcedValue(modeConfigValue)
+    ? modeConfigValue.value
+    : modeConfigValue
+  const modeSchema = z.enum(['default', 'insensitive'])
+  try {
+    return modeSchema.parse(actualModeValue)
+  } catch (err: any) {
+    throw new ShapeError(
+      `Invalid forced value for "${model}.${fieldName}.mode": ${err.message}`,
+    )
+  }
+}
+
+function applyScalarMode(
+  state: ScalarOpState,
+  model: string,
+  fieldName: string,
+): void {
+  if (!state.hasModeConfig) {
+    if (state.hasModeCompatibleOp) {
+      state.opSchemas.mode = z.enum(['default', 'insensitive']).optional()
+    }
+    return
+  }
+
+  if (!state.hasModeCompatibleOp) {
+    throw new ShapeError(
+      `"mode" on where field "${fieldName}" on model "${model}" requires a compatible operator (String: contains, startsWith, endsWith, equals; Json: string_contains, string_starts_with, string_ends_with)`,
+    )
+  }
+
+  if (state.modeConfigValue === true) {
+    state.opSchemas.mode = z.enum(['default', 'insensitive']).optional()
+    return
+  }
+
+  state.fieldForced.mode = parseForcedMode(
+    model,
+    fieldName,
+    state.modeConfigValue,
+  )
+}
+
+function combineUniqueSelectorSchema(
+  model: string,
+  fieldSchemas: Record<string, z.ZodTypeAny>,
+  hasForcedConditions: boolean,
+): z.ZodTypeAny | null {
+  const selectorKeys = Object.keys(fieldSchemas)
+  if (selectorKeys.length === 0) return null
+  if (selectorKeys.length === 1) return z.object(fieldSchemas).strict()
+
+  // Multiple unique selectors: Prisma's WhereUniqueInput accepts any one of
+  // them, so each is optional and the client must provide at least one
+  // (unless a forced selector already covers the constraint server-side).
+  const optionalSchemas: Record<string, z.ZodTypeAny> = {}
+  for (const [k, s] of Object.entries(fieldSchemas)) {
+    optionalSchemas[k] = s.optional()
+  }
+  const objectSchema = z.object(optionalSchemas).strict()
+
+  if (hasForcedConditions) return objectSchema
+
+  return objectSchema.refine(
+    (v: Record<string, unknown>) =>
+      selectorKeys.some((k) => v[k] !== undefined),
+    {
+      message: `Unique where for model "${model}" must specify at least one selector: ${selectorKeys.join(', ')}`,
+    },
+  )
+}
+
+function assertCompoundFieldMeta(
+  model: string,
+  key: string,
+  fieldName: string,
+  fieldMeta: FieldMeta | undefined,
+): FieldMeta {
+  if (!fieldMeta) {
+    throw new ShapeError(
+      `Unknown field "${fieldName}" in compound unique selector "${model}.${key}"`,
+    )
+  }
+
+  if (fieldMeta.isRelation) {
+    throw new ShapeError(
+      `Relation field "${fieldName}" cannot be used in compound unique selector "${model}.${key}"`,
+    )
+  }
+
+  return fieldMeta
+}
+
+function assertCompoundFieldValue(
+  model: string,
+  key: string,
+  fieldName: string,
+  fieldValue: unknown,
+): void {
+  if (isForcedValue(fieldValue) || !isPlainObject(fieldValue)) return
+
+  const operators = Object.keys(fieldValue)
+  throw new ShapeError(
+    `Invalid compound unique where shape for "${model}.${key}.${fieldName}". Prisma compound unique selectors do not accept filter operator objects${operators.length ? `: ${operators.join(', ')}` : ''}. Use direct values only.`,
+  )
+}
+
+function resolveSingleUniqueField(
+  model: string,
+  key: string,
+  fieldMeta: FieldMeta | undefined,
+  uniqueMap: UniqueMap,
+): FieldMeta {
+  if (!fieldMeta) {
+    const selectors = (uniqueMap[model] ?? [])
+      .map((constraint) => constraint.selector)
+      .join(', ')
+    throw new ShapeError(
+      `Unknown unique field or selector "${key}" on model "${model}"${selectors ? `. Unique selectors: ${selectors}` : ''}`,
+    )
+  }
+
+  if (fieldMeta.isRelation) {
+    throw new ShapeError(
+      `Relation field "${key}" cannot be used in unique where for model "${model}"`,
+    )
+  }
+
+  return fieldMeta
+}
+
+function assertSingleUniqueValue(
+  model: string,
+  key: string,
+  value: unknown,
+): void {
+  if (isForcedValue(value) || !isPlainObject(value)) return
+
+  const keys = Object.keys(value)
+
+  if (keys.includes('equals')) {
+    throw new ShapeError(
+      `Invalid unique where shape for "${model}.${key}". Prisma WhereUniqueInput does not accept filter operator objects. Use { ${key}: true } instead of { ${key}: { equals: true } }.`,
+    )
+  }
+
+  throw new ShapeError(
+    `Invalid unique where shape for "${model}.${key}". Prisma WhereUniqueInput does not accept operators: ${keys.join(', ')}. Use a direct unique value shape, for example { ${key}: true }.`,
+  )
+}
+
+function applyRelationFilterResult(
+  key: string,
+  model: string,
+  opSchemas: Record<string, z.ZodTypeAny>,
+  opForced: Record<string, WhereForced>,
+  hasForcedNull: boolean,
+  fieldSchemas: Record<string, z.ZodTypeAny>,
+  parentRelations: Record<string, Record<string, WhereForced>>,
+): void {
+  const hasClientOps = Object.keys(opSchemas).length > 0
+  const hasForcedOps = Object.keys(opForced).length > 0
+
+  if (!hasClientOps && !hasForcedOps && !hasForcedNull) {
+    throw new ShapeError(
+      `Relation filter for "${key}" on model "${model}" produced no conditions. Define at least one nested field in the operator shape.`,
+    )
+  }
+
+  if (hasClientOps) {
+    fieldSchemas[key] = buildRelationOpObjectSchema(
+      key,
+      opSchemas,
+      !hasForcedOps && !hasForcedNull,
+    )
+  }
+
+  if (hasForcedOps) {
+    parentRelations[key] = opForced
+  }
+}
+
+function recordCompoundUniqueEntry(
+  key: string,
+  entry: { schema?: z.ZodTypeAny; forced?: Record<string, unknown> },
+  fieldSchemas: Record<string, z.ZodTypeAny>,
+  forcedConditions: Record<string, unknown>,
+  forcedOnlyKeys: Set<string>,
+): void {
+  if (entry.schema) fieldSchemas[key] = entry.schema
+  else forcedOnlyKeys.add(key)
+
+  if (entry.forced) forcedConditions[key] = entry.forced
+}
+
 export function createWhereBuilder(
   typeMap: TypeMap,
   enumMap: EnumMap,
   scalarBase: ScalarBaseMap,
   uniqueMap: UniqueMap = {},
 ) {
+  function processWhereEntry(
+    key: string,
+    value: unknown,
+    model: string,
+    modelFields: Record<string, FieldMeta>,
+    fieldSchemas: Record<string, z.ZodTypeAny>,
+    scalarConditions: Record<string, unknown>,
+    relationForced: Record<string, Record<string, WhereForced>>,
+    currentDepth: number,
+  ): void {
+    if (COMBINATOR_KEYS.has(key)) {
+      processCombinator(
+        key as 'AND' | 'OR' | 'NOT',
+        value,
+        model,
+        fieldSchemas,
+        scalarConditions,
+        relationForced,
+        currentDepth,
+      )
+      return
+    }
+
+    const fieldMeta = modelFields[key]
+    if (!fieldMeta)
+      throw new ShapeError(`Unknown field "${key}" on model "${model}"`)
+
+    if (fieldMeta.isRelation) {
+      processRelationFilter(
+        key,
+        value,
+        fieldMeta,
+        model,
+        fieldSchemas,
+        relationForced,
+        currentDepth,
+        scalarConditions,
+      )
+      return
+    }
+
+    if (UNSUPPORTED_WHERE_TYPES.has(fieldMeta.type) && !fieldMeta.isList) {
+      throw new ShapeError(
+        `${fieldMeta.type} field "${key}" cannot be used in where filters`,
+      )
+    }
+
+    processScalarField(
+      key,
+      value,
+      model,
+      fieldMeta,
+      fieldSchemas,
+      scalarConditions,
+    )
+  }
+
   function buildWhereSchema(
     model: string,
     whereConfig: Record<string, unknown>,
@@ -154,73 +634,24 @@ export function createWhereBuilder(
     const relationForced: Record<string, Record<string, WhereForced>> = {}
 
     for (const [key, value] of Object.entries(whereConfig)) {
-      if (COMBINATOR_KEYS.has(key)) {
-        processCombinator(
-          key as 'AND' | 'OR' | 'NOT',
-          value,
-          model,
-          fieldSchemas,
-          scalarConditions,
-          relationForced,
-          currentDepth,
-        )
-        continue
-      }
-
-      const fieldMeta = modelFields[key]
-      if (!fieldMeta)
-        throw new ShapeError(`Unknown field "${key}" on model "${model}"`)
-
-      if (fieldMeta.isRelation) {
-        processRelationFilter(
-          key,
-          value,
-          fieldMeta,
-          model,
-          fieldSchemas,
-          relationForced,
-          currentDepth,
-          scalarConditions,
-        )
-        continue
-      }
-
-      if (UNSUPPORTED_WHERE_TYPES.has(fieldMeta.type) && !fieldMeta.isList) {
-        throw new ShapeError(
-          `${fieldMeta.type} field "${key}" cannot be used in where filters`,
-        )
-      }
-
-      processScalarField(
+      processWhereEntry(
         key,
         value,
         model,
-        fieldMeta,
+        modelFields,
         fieldSchemas,
         scalarConditions,
+        relationForced,
+        currentDepth,
       )
     }
 
-    const forcedOnlyKeys = new Set<string>()
-    for (const key of Object.keys(whereConfig)) {
-      if (COMBINATOR_KEYS.has(key)) continue
-      if (!(key in fieldSchemas)) {
-        forcedOnlyKeys.add(key)
-      }
-    }
-
-    for (const key of Object.keys(scalarConditions)) {
-      if (COMBINATOR_KEYS.has(key)) continue
-      if (!(key in fieldSchemas)) {
-        fieldSchemas[key] = z.object({}).strict().optional()
-      }
-    }
-
-    for (const key of Object.keys(relationForced)) {
-      if (!(key in fieldSchemas)) {
-        fieldSchemas[key] = z.object({}).strict().optional()
-      }
-    }
+    const forcedOnlyKeys = fillForcedPlaceholders(
+      whereConfig,
+      fieldSchemas,
+      scalarConditions,
+      relationForced,
+    )
 
     const schema =
       Object.keys(fieldSchemas).length > 0
@@ -261,49 +692,59 @@ export function createWhereBuilder(
     }
 
     if (result.schema) {
-      let elementSchema: z.ZodTypeAny = result.schema
-
-      if (!hasWhereForced(result.forced)) {
-        elementSchema = result.schema.refine(
-          (v: any) =>
-            v !== undefined &&
-            v !== null &&
-            Object.keys(v).some((k) => v[k] !== undefined),
-          { message: `"${key}" member must specify at least one condition` },
-        )
-      }
-
-      if (key === 'NOT') {
-        fieldSchemas[key] = z
-          .union([
-            elementSchema,
-            z.preprocess(coerceToArray, z.array(elementSchema).min(1)),
-          ])
-          .optional()
-      } else {
-        fieldSchemas[key] = z
-          .preprocess(coerceToArray, z.array(elementSchema).min(1))
-          .optional()
-      }
+      const elementSchema = buildCombinatorElementSchema(
+        key,
+        result.schema,
+        result.forced,
+      )
+      fieldSchemas[key] = buildCombinatorFieldSchema(key, elementSchema)
     }
 
-    if (hasWhereForced(result.forced)) {
-      if (key === 'AND' || key === 'OR') {
-        mergeScalarConditions(parentConditions, result.forced.conditions)
-        mergeRelationForcedMaps(parentRelations, result.forced.relations)
-      } else {
-        const notWhere = mergeWhereForced(undefined, result.forced)
-        if (Object.keys(notWhere).length > 0) {
-          const existing = parentConditions[key]
-          if (existing) {
-            parentConditions[key] = Array.isArray(existing)
-              ? [...existing, notWhere]
-              : [existing, notWhere]
-          } else {
-            parentConditions[key] = notWhere
-          }
-        }
-      }
+    mergeCombinatorForced(
+      key,
+      result.forced,
+      parentConditions,
+      parentRelations,
+    )
+  }
+
+  function buildRelationOp(
+    key: string,
+    op: string,
+    opValue: unknown,
+    fieldMeta: FieldMeta,
+    model: string,
+    depth: number,
+  ): { schema: z.ZodTypeAny | null; forced: WhereForced | null } {
+    if (!isPlainObject(opValue)) {
+      throw new ShapeError(
+        `Relation filter operator "${op}" on "${key}" must be an object defining nested where fields, or null for to-one existence checks`,
+      )
+    }
+
+    const nested = buildWhereSchema(fieldMeta.type, opValue, depth + 1)
+    const nestedHasForced = hasWhereForced(nested.forced)
+
+    if (!nested.schema && !nestedHasForced) {
+      throw new ShapeError(
+        `Empty nested where for relation "${key}.${op}" on model "${model}". Define at least one field.`,
+      )
+    }
+
+    if (NEGATIVE_RELATION_OPS.has(op) && nested.schema && nestedHasForced) {
+      throw new ShapeError(
+        `Relation filter "${key}.${op}" on model "${model}" mixes client-controlled and forced conditions. ` +
+          `Under negative relation operators (none, isNot), merging weakens the filter. ` +
+          `Either move forced conditions to a separate top-level "${op}" branch, ` +
+          `or make all conditions under this operator client-controlled or all forced.`,
+      )
+    }
+
+    return {
+      schema: nested.schema
+        ? refineRelationOpSchema(key, op, nested.schema, nested.forced)
+        : null,
+      forced: nestedHasForced ? nested.forced : null,
     }
   }
 
@@ -317,121 +758,135 @@ export function createWhereBuilder(
     depth: number,
     parentConditions: Record<string, unknown>,
   ): void {
-    if (!isPlainObject(value)) {
-      throw new ShapeError(
-        `Relation filter for "${key}" must be an object with operators (some, every, none, is, isNot)`,
-      )
-    }
-
     const allowedOps = fieldMeta.isList
       ? TO_MANY_RELATION_OPS
       : TO_ONE_RELATION_OPS
 
-    if (Object.keys(value).length === 0) {
-      throw new ShapeError(
-        `Empty relation filter for "${key}" on model "${model}". Define at least one operator: ${[...allowedOps].join(', ')}`,
-      )
-    }
+    assertRelationFilterValue(key, value, model, allowedOps)
 
     const opSchemas: Record<string, z.ZodTypeAny> = {}
     const opForced: Record<string, WhereForced> = {}
-    let hasClientOps = false
     let hasForcedNull = false
 
     for (const [op, opValue] of Object.entries(value)) {
-      if (!allowedOps.has(op)) {
-        const allowed = [...allowedOps].join(', ')
-        throw new ShapeError(
-          `Operator "${op}" not supported for ${fieldMeta.isList ? 'to-many' : 'to-one'} relation "${key}". Allowed: ${allowed}`,
-        )
-      }
+      assertRelationOpAllowed(key, op, fieldMeta, allowedOps)
 
       if (opValue === null) {
-        if (!TO_ONE_RELATION_OPS.has(op)) {
-          throw new ShapeError(
-            `Null value for operator "${op}" is only valid on to-one relation operators (is, isNot), not on "${key}"`,
-          )
-        }
-        const existing = parentConditions[key]
-        if (existing && isPlainObject(existing)) {
-          (existing as Record<string, unknown>)[op] = null
-        } else {
-          parentConditions[key] = { [op]: null }
-        }
+        applyForcedNullOp(parentConditions, key, op)
         hasForcedNull = true
         continue
       }
 
-      if (!isPlainObject(opValue)) {
-        throw new ShapeError(
-          `Relation filter operator "${op}" on "${key}" must be an object defining nested where fields, or null for to-one existence checks`,
-        )
-      }
-
-      const nested = buildWhereSchema(fieldMeta.type, opValue, depth + 1)
-
-      if (!nested.schema && !hasWhereForced(nested.forced)) {
-        throw new ShapeError(
-          `Empty nested where for relation "${key}.${op}" on model "${model}". Define at least one field.`,
-        )
-      }
-
-      if (NEGATIVE_RELATION_OPS.has(op) && nested.schema && hasWhereForced(nested.forced)) {
-        throw new ShapeError(
-          `Relation filter "${key}.${op}" on model "${model}" mixes client-controlled and forced conditions. ` +
-            `Under negative relation operators (none, isNot), merging weakens the filter. ` +
-            `Either move forced conditions to a separate top-level "${op}" branch, ` +
-            `or make all conditions under this operator client-controlled or all forced.`,
-        )
-      }
-
-      if (nested.schema) {
-        if (!hasWhereForced(nested.forced)) {
-          opSchemas[op] = nested.schema.refine(
-            (v: any) => v === undefined || Object.keys(v).length > 0,
-            {
-              message: `Relation filter "${key}.${op}" requires at least one condition`,
-            },
-          )
-        } else {
-          opSchemas[op] = nested.schema
-        }
-        hasClientOps = true
-      }
-
-      if (hasWhereForced(nested.forced)) {
-        opForced[op] = nested.forced
-      }
+      const built = buildRelationOp(key, op, opValue, fieldMeta, model, depth)
+      if (built.schema) opSchemas[op] = built.schema
+      if (built.forced) opForced[op] = built.forced
     }
 
-    if (!hasClientOps && Object.keys(opForced).length === 0 && !hasForcedNull) {
+    applyRelationFilterResult(
+      key,
+      model,
+      opSchemas,
+      opForced,
+      hasForcedNull,
+      fieldSchemas,
+      parentRelations,
+    )
+  }
+
+  function parseForcedScalarOp(
+    model: string,
+    fieldName: string,
+    fieldMeta: FieldMeta,
+    op: string,
+    opValue: unknown,
+  ): unknown {
+    const actualOpValue = isForcedValue(opValue) ? opValue.value : opValue
+    const opSchema = createOperatorSchema(fieldMeta, op, enumMap, scalarBase)
+    try {
+      return opSchema.parse(actualOpValue)
+    } catch (err: any) {
       throw new ShapeError(
-        `Relation filter for "${key}" on model "${model}" produced no conditions. Define at least one nested field in the operator shape.`,
+        `Invalid forced value for "${model}.${fieldName}.${op}": ${err.message}`,
       )
     }
+  }
 
-    if (hasClientOps) {
-      const clientOpKeys = Object.keys(opSchemas)
-      const opObjSchema = z.object(opSchemas).strict()
+  function collectScalarOps(
+    model: string,
+    fieldName: string,
+    fieldMeta: FieldMeta,
+    operators: Record<string, unknown>,
+  ): ScalarOpState {
+    const state: ScalarOpState = {
+      opSchemas: {},
+      fieldForced: {},
+      clientOpKeys: [],
+      hasModeCompatibleOp: false,
+      hasModeConfig: false,
+      modeConfigValue: undefined,
+    }
 
-      if (Object.keys(opForced).length === 0 && !hasForcedNull) {
-        fieldSchemas[key] = opObjSchema
-          .refine(
-            (v) =>
-              clientOpKeys.some(
-                (k) => (v as Record<string, unknown>)[k] !== undefined,
-              ),
-            { message: `At least one relation operator required for "${key}"` },
-          )
-          .optional()
+    for (const [op, opValue] of Object.entries(operators)) {
+      if (op === 'mode') {
+        state.hasModeConfig = true
+        state.modeConfigValue = opValue
+        continue
+      }
+
+      if (opValue === true) {
+        state.opSchemas[op] = createOperatorSchema(
+          fieldMeta,
+          op,
+          enumMap,
+          scalarBase,
+        ).optional()
+        state.clientOpKeys.push(op)
       } else {
-        fieldSchemas[key] = opObjSchema.optional()
+        state.fieldForced[op] = parseForcedScalarOp(
+          model,
+          fieldName,
+          fieldMeta,
+          op,
+          opValue,
+        )
+      }
+
+      if (!fieldMeta.isList && isModeCompatibleOp(fieldMeta.type, op)) {
+        state.hasModeCompatibleOp = true
       }
     }
 
-    if (Object.keys(opForced).length > 0) {
-      parentRelations[key] = opForced
+    return state
+  }
+
+  function buildClientScalarSchema(
+    fieldName: string,
+    fieldMeta: FieldMeta,
+    opSchemas: Record<string, z.ZodTypeAny>,
+    clientOpKeys: string[],
+  ): z.ZodTypeAny {
+    const opObj = z.object(opSchemas).strict()
+    const refined = opObj.refine(
+      (v) =>
+        clientOpKeys.some(
+          (k) => (v as Record<string, unknown>)[k] !== undefined,
+        ),
+      {
+        message: `At least one operator required for where field "${fieldName}"`,
+      },
+    )
+
+    if ('equals' in opSchemas && fieldMeta.type !== 'Json') {
+      const equalsBase = createOperatorSchema(
+        fieldMeta,
+        'equals',
+        enumMap,
+        scalarBase,
+      )
+      return z.union([refined, equalsBase]).optional()
     }
+
+    return refined.optional()
   }
 
   function processScalarField(
@@ -448,121 +903,22 @@ export function createWhereBuilder(
       )
     }
 
-    const opSchemas: Record<string, z.ZodTypeAny> = {}
-    const fieldForced: Record<string, unknown> = {}
-    let hasClientOps = false
-    let hasModeCompatibleOp = false
-    const clientOpKeys: string[] = []
-    let modeConfigValue: unknown = undefined
-    let hasModeConfig = false
+    const state = collectScalarOps(model, fieldName, fieldMeta, operators)
 
-    for (const [op, opValue] of Object.entries(operators)) {
-      if (op === 'mode') {
-        hasModeConfig = true
-        modeConfigValue = opValue
-        continue
-      }
+    assertScalarOpsPresent(state, model, fieldName)
+    applyScalarMode(state, model, fieldName)
 
-      if (opValue === true) {
-        opSchemas[op] = createOperatorSchema(
-          fieldMeta,
-          op,
-          enumMap,
-          scalarBase,
-        ).optional()
-        hasClientOps = true
-        clientOpKeys.push(op)
-        if (!fieldMeta.isList && isModeCompatibleOp(fieldMeta.type, op)) {
-          hasModeCompatibleOp = true
-        }
-      } else {
-        const actualOpValue = isForcedValue(opValue) ? opValue.value : opValue
-        const opSchema = createOperatorSchema(
-          fieldMeta,
-          op,
-          enumMap,
-          scalarBase,
-        )
-        let parsed: unknown
-        try {
-          parsed = opSchema.parse(actualOpValue)
-        } catch (err: any) {
-          throw new ShapeError(
-            `Invalid forced value for "${model}.${fieldName}.${op}": ${err.message}`,
-          )
-        }
-        fieldForced[op] = parsed
-        if (!fieldMeta.isList && isModeCompatibleOp(fieldMeta.type, op)) {
-          hasModeCompatibleOp = true
-        }
-      }
-    }
-
-    if (!hasClientOps && Object.keys(fieldForced).length === 0) {
-      if (hasModeConfig) {
-        throw new ShapeError(
-          `Where field "${fieldName}" on model "${model}" has "mode" but no operators. Add at least one compatible operator.`,
-        )
-      }
-      throw new ShapeError(
-        `Empty operator config for where field "${fieldName}" on model "${model}". Define at least one operator.`,
+    if (state.clientOpKeys.length > 0) {
+      fieldSchemas[fieldName] = buildClientScalarSchema(
+        fieldName,
+        fieldMeta,
+        state.opSchemas,
+        state.clientOpKeys,
       )
     }
 
-    if (hasModeConfig) {
-      if (!hasModeCompatibleOp) {
-        throw new ShapeError(
-          `"mode" on where field "${fieldName}" on model "${model}" requires a compatible operator (String: contains, startsWith, endsWith, equals; Json: string_contains, string_starts_with, string_ends_with)`,
-        )
-      }
-      if (modeConfigValue === true) {
-        opSchemas.mode = z.enum(['default', 'insensitive']).optional()
-      } else {
-        const actualModeValue = isForcedValue(modeConfigValue)
-          ? modeConfigValue.value
-          : modeConfigValue
-        const modeSchema = z.enum(['default', 'insensitive'])
-        let parsed: unknown
-        try {
-          parsed = modeSchema.parse(actualModeValue)
-        } catch (err: any) {
-          throw new ShapeError(
-            `Invalid forced value for "${model}.${fieldName}.mode": ${err.message}`,
-          )
-        }
-        fieldForced.mode = parsed
-      }
-    } else if (hasModeCompatibleOp) {
-      opSchemas.mode = z.enum(['default', 'insensitive']).optional()
-    }
-
-    if (hasClientOps) {
-      const opObj = z.object(opSchemas).strict()
-      const refined = opObj.refine(
-        (v) =>
-          clientOpKeys.some(
-            (k) => (v as Record<string, unknown>)[k] !== undefined,
-          ),
-        {
-          message: `At least one operator required for where field "${fieldName}"`,
-        },
-      )
-
-      if ('equals' in opSchemas && fieldMeta.type !== 'Json') {
-        const equalsBase = createOperatorSchema(
-          fieldMeta,
-          'equals',
-          enumMap,
-          scalarBase,
-        )
-        fieldSchemas[fieldName] = z.union([refined, equalsBase]).optional()
-      } else {
-        fieldSchemas[fieldName] = refined.optional()
-      }
-    }
-
-    if (Object.keys(fieldForced).length > 0) {
-      scalarConditions[fieldName] = fieldForced
+    if (Object.keys(state.fieldForced).length > 0) {
+      scalarConditions[fieldName] = state.fieldForced
     }
   }
 
@@ -648,6 +1004,117 @@ export function createWhereBuilder(
     return actual
   }
 
+  function buildCompoundUniqueEntry(
+    model: string,
+    key: string,
+    constraint: UniqueConstraint,
+    value: unknown,
+    modelFields: Record<string, FieldMeta>,
+  ): { schema?: z.ZodTypeAny; forced?: Record<string, unknown> } {
+    const compoundConfig = assertCompoundSelectorConfig(
+      model,
+      key,
+      constraint,
+      value,
+    )
+
+    const nestedSchemas: Record<string, z.ZodTypeAny> = {}
+    const forcedCompound: Record<string, unknown> = {}
+
+    for (const fieldName of constraint.fields) {
+      const fieldMeta = assertCompoundFieldMeta(
+        model,
+        key,
+        fieldName,
+        modelFields[fieldName],
+      )
+      const fieldValue = compoundConfig[fieldName]
+
+      assertCompoundFieldValue(model, key, fieldName, fieldValue)
+
+      if (fieldValue === true) {
+        nestedSchemas[fieldName] = buildUniqueWhereFieldSchema(fieldMeta, false)
+      } else {
+        forcedCompound[fieldName] = parseForcedUniqueValue(
+          model,
+          fieldName,
+          fieldMeta,
+          fieldValue,
+          false,
+        )
+      }
+    }
+
+    return {
+      schema:
+        Object.keys(nestedSchemas).length > 0
+          ? z.object(nestedSchemas).strict()
+          : undefined,
+      forced:
+        Object.keys(forcedCompound).length > 0 ? forcedCompound : undefined,
+    }
+  }
+
+  function processUniqueWhereEntry(
+    model: string,
+    key: string,
+    value: unknown,
+    modelFields: Record<string, FieldMeta>,
+    fieldSchemas: Record<string, z.ZodTypeAny>,
+    forcedConditions: Record<string, unknown>,
+    forcedOnlyKeys: Set<string>,
+  ): void {
+    if (COMBINATOR_KEYS.has(key)) {
+      throw new ShapeError(
+        `Combinator "${key}" is not supported in unique where for model "${model}"`,
+      )
+    }
+
+    const constraint = getUniqueConstraint(model, key)
+
+    if (constraint && constraint.fields.length > 1) {
+      const entry = buildCompoundUniqueEntry(
+        model,
+        key,
+        constraint,
+        value,
+        modelFields,
+      )
+
+      recordCompoundUniqueEntry(
+        key,
+        entry,
+        fieldSchemas,
+        forcedConditions,
+        forcedOnlyKeys,
+      )
+      return
+    }
+
+    const fieldMeta = resolveSingleUniqueField(
+      model,
+      key,
+      modelFields[key],
+      uniqueMap,
+    )
+
+    assertSingleUniqueValue(model, key, value)
+
+    if (value === true) {
+      fieldSchemas[key] = buildUniqueWhereFieldSchema(fieldMeta, true)
+      return
+    }
+
+    forcedConditions[key] = parseForcedUniqueValue(
+      model,
+      key,
+      fieldMeta,
+      value,
+      true,
+    )
+    forcedOnlyKeys.add(key)
+  }
+
   function buildUniqueWhereSchema(
     model: string,
     whereConfig: Record<string, unknown>,
@@ -660,160 +1127,23 @@ export function createWhereBuilder(
     const forcedOnlyKeys = new Set<string>()
 
     for (const [key, value] of Object.entries(whereConfig)) {
-      if (COMBINATOR_KEYS.has(key)) {
-        throw new ShapeError(
-          `Combinator "${key}" is not supported in unique where for model "${model}"`,
-        )
-      }
-
-      const constraint = getUniqueConstraint(model, key)
-
-      if (constraint && constraint.fields.length > 1) {
-        const compoundConfig = assertCompoundSelectorConfig(
-          model,
-          key,
-          constraint,
-          value,
-        )
-
-        const nestedSchemas: Record<string, z.ZodTypeAny> = {}
-        const forcedCompound: Record<string, unknown> = {}
-
-        for (const fieldName of constraint.fields) {
-          const fieldMeta = modelFields[fieldName]
-          if (!fieldMeta) {
-            throw new ShapeError(
-              `Unknown field "${fieldName}" in compound unique selector "${model}.${key}"`,
-            )
-          }
-
-          if (fieldMeta.isRelation) {
-            throw new ShapeError(
-              `Relation field "${fieldName}" cannot be used in compound unique selector "${model}.${key}"`,
-            )
-          }
-
-          const fieldValue = compoundConfig[fieldName]
-          const forced = isForcedValue(fieldValue)
-
-          if (!forced && isPlainObject(fieldValue)) {
-            const operators = Object.keys(fieldValue)
-            throw new ShapeError(
-              `Invalid compound unique where shape for "${model}.${key}.${fieldName}". Prisma compound unique selectors do not accept filter operator objects${operators.length ? `: ${operators.join(', ')}` : ''}. Use direct values only.`,
-            )
-          }
-
-          const directSchema = buildUniqueWhereFieldSchema(
-            fieldMeta,
-            false,
-          )
-
-          if (fieldValue === true) {
-            nestedSchemas[fieldName] = directSchema
-          } else {
-            forcedCompound[fieldName] = parseForcedUniqueValue(
-              model,
-              fieldName,
-              fieldMeta,
-              fieldValue,
-              false,
-            )
-          }
-        }
-
-        if (Object.keys(nestedSchemas).length > 0) {
-          fieldSchemas[key] = z.object(nestedSchemas).strict()
-        }
-
-        if (Object.keys(forcedCompound).length > 0) {
-          forcedConditions[key] = forcedCompound
-        }
-
-        if (Object.keys(nestedSchemas).length === 0) {
-          forcedOnlyKeys.add(key)
-        }
-
-        continue
-      }
-
-      const fieldMeta = modelFields[key]
-      if (!fieldMeta) {
-        const selectors = (uniqueMap[model] ?? [])
-          .map((constraint) => constraint.selector)
-          .join(', ')
-        throw new ShapeError(
-          `Unknown unique field or selector "${key}" on model "${model}"${selectors ? `. Unique selectors: ${selectors}` : ''}`,
-        )
-      }
-
-      if (fieldMeta.isRelation) {
-        throw new ShapeError(
-          `Relation field "${key}" cannot be used in unique where for model "${model}"`,
-        )
-      }
-
-      const forced = isForcedValue(value)
-
-      if (!forced && isPlainObject(value)) {
-        const keys = Object.keys(value)
-
-        if (keys.includes('equals')) {
-          throw new ShapeError(
-            `Invalid unique where shape for "${model}.${key}". Prisma WhereUniqueInput does not accept filter operator objects. Use { ${key}: true } instead of { ${key}: { equals: true } }.`,
-          )
-        }
-
-        throw new ShapeError(
-          `Invalid unique where shape for "${model}.${key}". Prisma WhereUniqueInput does not accept operators: ${keys.join(', ')}. Use a direct unique value shape, for example { ${key}: true }.`,
-        )
-      }
-
-      const directSchema = buildUniqueWhereFieldSchema(fieldMeta, true)
-
-      if (value === true) {
-        fieldSchemas[key] = directSchema
-        continue
-      }
-
-      forcedConditions[key] = parseForcedUniqueValue(
+      processUniqueWhereEntry(
         model,
         key,
-        fieldMeta,
         value,
-        true,
+        modelFields,
+        fieldSchemas,
+        forcedConditions,
+        forcedOnlyKeys,
       )
-      forcedOnlyKeys.add(key)
-    }
-
-    const selectorKeys = Object.keys(fieldSchemas)
-    let schema: z.ZodTypeAny | null
-    if (selectorKeys.length === 0) {
-      schema = null
-    } else if (selectorKeys.length === 1) {
-      schema = z.object(fieldSchemas).strict()
-    } else {
-      // Multiple unique selectors: Prisma's WhereUniqueInput accepts any one of
-      // them, so each is optional and the client must provide at least one
-      // (unless a forced selector already covers the constraint server-side).
-      const optionalSchemas: Record<string, z.ZodTypeAny> = {}
-      for (const [k, s] of Object.entries(fieldSchemas)) {
-        optionalSchemas[k] = s.optional()
-      }
-      const objectSchema = z.object(optionalSchemas).strict()
-      schema =
-        Object.keys(forcedConditions).length > 0
-          ? objectSchema
-          : objectSchema.refine(
-              (v: Record<string, unknown>) =>
-                selectorKeys.some((k) => v[k] !== undefined),
-              {
-                message: `Unique where for model "${model}" must specify at least one selector: ${selectorKeys.join(', ')}`,
-              },
-            )
     }
 
     return {
-      schema,
+      schema: combineUniqueSelectorSchema(
+        model,
+        fieldSchemas,
+        Object.keys(forcedConditions).length > 0,
+      ),
       forced: {
         conditions: forcedConditions,
         relations: {},

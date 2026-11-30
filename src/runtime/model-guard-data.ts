@@ -121,6 +121,11 @@ function collectRelationCoveredFks(
   return covered
 }
 
+function isCreateInputRequired(meta: FieldMeta): boolean {
+  if (meta.isRelation || meta.isUpdatedAt || meta.hasDefault) return false
+  return meta.isRequired
+}
+
 export function validateCreateCompleteness(
   modelName: string,
   dataConfig: Record<string, true | unknown>,
@@ -139,10 +144,7 @@ export function validateCreateCompleteness(
   const relationCoveredFks = collectRelationCoveredFks(modelFields, dataConfig)
 
   for (const [fieldName, meta] of Object.entries(modelFields)) {
-    if (meta.isRelation) continue
-    if (meta.isUpdatedAt) continue
-    if (meta.hasDefault) continue
-    if (!meta.isRequired) continue
+    if (!isCreateInputRequired(meta)) continue
     if (fieldName in dataConfig) continue
     if (scopeFks.has(fieldName)) continue
     if (relationCoveredFks.has(fieldName)) continue
@@ -639,6 +641,216 @@ function buildRelationWriteSchema(
   return z.object(opSchemas).strict()
 }
 
+interface DataBuildContext {
+  model: string
+  mode: 'create' | 'update'
+  modelFields: Record<string, FieldMeta>
+  typeMap: TypeMap
+  uniqueMap: UniqueMap
+  enumMap: EnumMap
+  scalarBase: ScalarBaseMap
+  schemaBuilder: ReturnType<typeof createSchemaBuilder>
+  zodDefaultSet: Set<string> | undefined
+  allowRelationWrites: boolean
+}
+
+interface DataAccumulator {
+  schemaMap: Record<string, z.ZodTypeAny>
+  forced: Record<string, unknown>
+}
+
+function buildUnsupportedField(
+  ctx: DataBuildContext,
+  acc: DataAccumulator,
+  fieldName: string,
+  value: unknown,
+): void {
+  if (isUnsupportedMarker(value)) return
+  if (value === true || typeof value === 'function') {
+    throw new ShapeError(
+      `Field "${fieldName}" on model "${ctx.model}" has an Unsupported type and cannot be client-controlled. Use unsupported() to acknowledge it or a forced server value.`,
+    )
+  }
+  const actualValue = isForcedValue(value) ? value.value : value
+  acc.forced[fieldName] = deepClone(actualValue)
+}
+
+function buildRelationField(
+  ctx: DataBuildContext,
+  acc: DataAccumulator,
+  fieldName: string,
+  fieldMeta: FieldMeta,
+  value: unknown,
+): void {
+  if (!ctx.allowRelationWrites) {
+    throw new ShapeError(
+      `Field "${fieldName}" on model "${ctx.model}" is a relation. Relation writes are not supported for this method.`,
+    )
+  }
+  if (!isPlainObject(value)) {
+    throw new ShapeError(
+      `Relation field "${fieldName}" on model "${ctx.model}" requires a relation write config object`,
+    )
+  }
+  acc.schemaMap[fieldName] = buildRelationWriteSchema(
+    ctx.model,
+    fieldName,
+    fieldMeta.type,
+    fieldMeta.isList,
+    value as Record<string, unknown>,
+    ctx.typeMap,
+    ctx.uniqueMap,
+    ctx.enumMap,
+    ctx.scalarBase,
+    ctx.schemaBuilder,
+  ).optional()
+}
+
+function buildRefinedField(
+  ctx: DataBuildContext,
+  fieldName: string,
+  fieldMeta: FieldMeta,
+  refine: DataFieldRefine,
+): z.ZodTypeAny {
+  const baseSchema: z.ZodTypeAny = ctx.schemaBuilder.buildBaseFieldSchema(
+    ctx.model,
+    fieldName,
+  )
+  let refined: unknown
+  try {
+    refined = refine(baseSchema)
+  } catch (err: any) {
+    throw new ShapeError(
+      `Invalid inline refine for "${ctx.model}.${fieldName}": ${err.message}`,
+      { cause: err },
+    )
+  }
+
+  if (!isZodSchema(refined)) {
+    throw new ShapeError(
+      `Inline refine for "${ctx.model}.${fieldName}" must return a Zod schema`,
+    )
+  }
+
+  const handlesUndefined = schemaProducesValueForUndefined(
+    refined as z.ZodTypeAny,
+  )
+
+  return applyCreateUpdateNullability(
+    fieldMeta,
+    refined as z.ZodTypeAny,
+    { mode: ctx.mode, handlesUndefined },
+  )
+}
+
+function parseForcedDataValue(
+  ctx: DataBuildContext,
+  fieldName: string,
+  fieldMeta: FieldMeta,
+  value: unknown,
+): unknown {
+  const actualValue = isForcedValue(value) ? value.value : value
+  let fieldSchema: z.ZodTypeAny = ctx.schemaBuilder.buildFieldSchema(
+    ctx.model,
+    fieldName,
+  )
+  if (!fieldMeta.isRequired) {
+    fieldSchema = fieldSchema.nullable()
+  }
+  try {
+    return fieldSchema.parse(actualValue)
+  } catch (err: any) {
+    throw new ShapeError(
+      `Invalid forced data value for "${ctx.model}.${fieldName}": ${err.message}`,
+    )
+  }
+}
+
+function buildScalarField(
+  ctx: DataBuildContext,
+  acc: DataAccumulator,
+  fieldName: string,
+  fieldMeta: FieldMeta,
+  value: unknown,
+): void {
+  if (fieldMeta.isUpdatedAt)
+    throw new ShapeError(
+      `updatedAt field "${fieldName}" cannot be used in data shape`,
+    )
+
+  if (typeof value === 'function') {
+    acc.schemaMap[fieldName] = buildRefinedField(
+      ctx,
+      fieldName,
+      fieldMeta,
+      value as DataFieldRefine,
+    )
+  } else if (value === true) {
+    const fieldSchema = ctx.schemaBuilder.buildFieldSchema(ctx.model, fieldName)
+    const isZodDefaultField =
+      ctx.zodDefaultSet !== undefined && ctx.zodDefaultSet.has(fieldName)
+
+    acc.schemaMap[fieldName] = applyCreateUpdateNullability(
+      fieldMeta,
+      fieldSchema,
+      { mode: ctx.mode, handlesUndefined: isZodDefaultField },
+    )
+  } else {
+    acc.forced[fieldName] = parseForcedDataValue(ctx, fieldName, fieldMeta, value)
+  }
+}
+
+function buildDataField(
+  ctx: DataBuildContext,
+  acc: DataAccumulator,
+  fieldName: string,
+  value: unknown,
+): void {
+  const fieldMeta = ctx.modelFields[fieldName]
+
+  if (!fieldMeta) {
+    if (isUnsupportedMarker(value)) return
+    throw new ShapeError(`Unknown field "${fieldName}" on model "${ctx.model}"`)
+  }
+
+  if (fieldMeta.isUnsupported) {
+    buildUnsupportedField(ctx, acc, fieldName, value)
+    return
+  }
+
+  if (fieldMeta.isRelation) {
+    buildRelationField(ctx, acc, fieldName, fieldMeta, value)
+    return
+  }
+
+  buildScalarField(ctx, acc, fieldName, fieldMeta, value)
+}
+
+function applyZodDefaultForced(
+  ctx: DataBuildContext,
+  acc: DataAccumulator,
+  zodDefaultFields: readonly string[],
+  dataConfig: Record<string, true | unknown>,
+): void {
+  for (const fieldName of zodDefaultFields) {
+    if (fieldName in dataConfig) continue
+    const fieldMeta = ctx.modelFields[fieldName]
+    if (!fieldMeta) continue
+    if (fieldMeta.isRelation) continue
+    if (fieldMeta.isUpdatedAt) continue
+
+    const fieldSchema = ctx.schemaBuilder.buildFieldSchema(ctx.model, fieldName)
+    const result = fieldSchema.safeParse(undefined)
+    if (result.success && result.data !== undefined) {
+      acc.forced[fieldName] = result.data
+    } else {
+      throw new ShapeError(
+        `Field "${fieldName}" on model "${ctx.model}" has @zod default/catch but its schema does not produce a value for undefined input`,
+      )
+    }
+  }
+}
+
 export function buildDataSchema(
   model: string,
   dataConfig: Record<string, true | unknown>,
@@ -659,148 +871,31 @@ export function buildDataSchema(
     ? new Set(zodDefaultFields)
     : undefined
 
-  const schemaMap: Record<string, z.ZodTypeAny> = {}
-  const forced: Record<string, unknown> = {}
+  const ctx: DataBuildContext = {
+    model,
+    mode,
+    modelFields,
+    typeMap,
+    uniqueMap,
+    enumMap,
+    scalarBase,
+    schemaBuilder,
+    zodDefaultSet,
+    allowRelationWrites,
+  }
+  const acc: DataAccumulator = { schemaMap: {}, forced: {} }
 
   for (const [fieldName, value] of Object.entries(dataConfig)) {
-    const fieldMeta = modelFields[fieldName]
-
-    if (!fieldMeta) {
-      if (isUnsupportedMarker(value)) {
-        continue
-      }
-      throw new ShapeError(`Unknown field "${fieldName}" on model "${model}"`)
-    }
-
-    if (fieldMeta.isUnsupported) {
-      if (isUnsupportedMarker(value)) {
-        continue
-      }
-      if (value === true || typeof value === 'function') {
-        throw new ShapeError(
-          `Field "${fieldName}" on model "${model}" has an Unsupported type and cannot be client-controlled. Use unsupported() to acknowledge it or a forced server value.`,
-        )
-      }
-      const actualValue = isForcedValue(value) ? value.value : value
-      forced[fieldName] = deepClone(actualValue)
-      continue
-    }
-
-    if (fieldMeta.isRelation) {
-      if (!allowRelationWrites) {
-        throw new ShapeError(
-          `Field "${fieldName}" on model "${model}" is a relation. Relation writes are not supported for this method.`,
-        )
-      }
-      if (!isPlainObject(value)) {
-        throw new ShapeError(
-          `Relation field "${fieldName}" on model "${model}" requires a relation write config object`,
-        )
-      }
-      schemaMap[fieldName] = buildRelationWriteSchema(
-        model,
-        fieldName,
-        fieldMeta.type,
-        fieldMeta.isList,
-        value as Record<string, unknown>,
-        typeMap,
-        uniqueMap,
-        enumMap,
-        scalarBase,
-        schemaBuilder,
-      ).optional()
-      continue
-    }
-
-    if (fieldMeta.isUpdatedAt)
-      throw new ShapeError(
-        `updatedAt field "${fieldName}" cannot be used in data shape`,
-      )
-
-    if (typeof value === 'function') {
-      const baseSchema: z.ZodTypeAny = schemaBuilder.buildBaseFieldSchema(
-        model,
-        fieldName,
-      )
-      let refined: unknown
-      try {
-        refined = (value as DataFieldRefine)(baseSchema)
-      } catch (err: any) {
-        throw new ShapeError(
-          `Invalid inline refine for "${model}.${fieldName}": ${err.message}`,
-          { cause: err },
-        )
-      }
-
-      if (!isZodSchema(refined)) {
-        throw new ShapeError(
-          `Inline refine for "${model}.${fieldName}" must return a Zod schema`,
-        )
-      }
-
-      const handlesUndefined = schemaProducesValueForUndefined(
-        refined as z.ZodTypeAny,
-      )
-
-      schemaMap[fieldName] = applyCreateUpdateNullability(
-        fieldMeta,
-        refined as z.ZodTypeAny,
-        { mode, handlesUndefined },
-      )
-    } else if (value === true) {
-      const fieldSchema = schemaBuilder.buildFieldSchema(model, fieldName)
-      const isZodDefaultField =
-        zodDefaultSet !== undefined && zodDefaultSet.has(fieldName)
-
-      schemaMap[fieldName] = applyCreateUpdateNullability(
-        fieldMeta,
-        fieldSchema,
-        { mode, handlesUndefined: isZodDefaultField },
-      )
-    } else {
-      const actualValue = isForcedValue(value) ? value.value : value
-      let fieldSchema: z.ZodTypeAny = schemaBuilder.buildFieldSchema(
-        model,
-        fieldName,
-      )
-      if (!fieldMeta.isRequired) {
-        fieldSchema = fieldSchema.nullable()
-      }
-      let parsed: unknown
-      try {
-        parsed = fieldSchema.parse(actualValue)
-      } catch (err: any) {
-        throw new ShapeError(
-          `Invalid forced data value for "${model}.${fieldName}": ${err.message}`,
-        )
-      }
-      forced[fieldName] = parsed
-    }
+    buildDataField(ctx, acc, fieldName, value)
   }
 
   if (mode === 'create' && zodDefaultFields) {
-    for (const fieldName of zodDefaultFields) {
-      if (fieldName in dataConfig) continue
-      const fieldMeta = modelFields[fieldName]
-      if (!fieldMeta) continue
-      if (fieldMeta.isRelation) continue
-      if (fieldMeta.isUpdatedAt) continue
-
-      const fieldSchema = schemaBuilder.buildFieldSchema(model, fieldName)
-      const result = fieldSchema.safeParse(undefined)
-      if (result.success && result.data !== undefined) {
-        forced[fieldName] = result.data
-      } else {
-        throw new ShapeError(
-          `Field "${fieldName}" on model "${model}" has @zod default/catch but its schema does not produce a value for undefined input`,
-        )
-      }
-    }
+    applyZodDefaultForced(ctx, acc, zodDefaultFields, dataConfig)
   }
 
   return {
-    schema: z.object(schemaMap).strict(),
-    forced,
+    schema: z.object(acc.schemaMap).strict(),
+    forced: acc.forced,
   }
 }
 

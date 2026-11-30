@@ -35,349 +35,412 @@ const METHOD_ARITY: Record<string, [number, number]> = {
 const MAX_DIRECTIVE_LENGTH = 1024
 const MAX_CHAIN_DEPTH = 20
 
+type Invalid = { valid: false; reason: string }
+
 type ValidationResult =
   | { valid: true; methods: string[] }
-  | { valid: false; reason: string }
+  | Invalid
 
-export function validateDirective(raw: string): ValidationResult {
-  if (raw.length > MAX_DIRECTIVE_LENGTH) {
-    return { valid: false, reason: 'Directive exceeds maximum length' }
+type Failure = Invalid | null
+
+interface Cursor {
+  input: string
+  pos: number
+}
+
+function invalid(reason: string): Invalid {
+  return { valid: false, reason }
+}
+
+function peek(c: Cursor): string {
+  return c.input[c.pos] ?? ''
+}
+
+function advance(c: Cursor): string {
+  return c.input[c.pos++] ?? ''
+}
+
+function skipWhitespace(c: Cursor): void {
+  while (c.pos < c.input.length && (c.input[c.pos] === ' ' || c.input[c.pos] === '\t')) {
+    c.pos++
   }
+}
 
-  const input = raw.trim()
-  if (input.length === 0) {
-    return { valid: false, reason: 'Empty directive' }
-  }
-  if (input[0] !== '.') {
-    return { valid: false, reason: 'Directive must start with "."' }
-  }
+function skipDigits(c: Cursor): void {
+  while (c.pos < c.input.length && /[0-9]/.test(peek(c))) advance(c)
+}
 
-  let pos = 0
-  let chainCount = 0
-  const methods: string[] = []
+const STRING_ESCAPES = new Set(["'", '"', '\\'])
 
-  function peek(): string {
-    return input[pos] ?? ''
-  }
+function isQuoteChar(ch: string): boolean {
+  return ch === '"' || ch === "'"
+}
 
-  function advance(): string {
-    return input[pos++] ?? ''
-  }
-
-  function skipWhitespace(): void {
-    while (pos < input.length && (input[pos] === ' ' || input[pos] === '\t')) {
-      pos++
+function parseString(c: Cursor): Failure {
+  const quote = peek(c)
+  if (!isQuoteChar(quote)) return null
+  advance(c)
+  while (c.pos < c.input.length) {
+    const ch = c.input[c.pos]
+    if (ch === '\\') {
+      const next = c.input[c.pos + 1]
+      if (next !== undefined && STRING_ESCAPES.has(next)) {
+        c.pos += 2
+        continue
+      }
+      return invalid(`Invalid escape sequence "\\${next ?? ''}" in string`)
     }
-  }
-
-  function parseString(): ValidationResult | null {
-    const quote = peek()
-    if (quote !== '"' && quote !== "'") return null
-    advance()
-    while (pos < input.length) {
-      const ch = input[pos]
-      if (ch === '\\') {
-        const next = input[pos + 1]
-        if (next === "'" || next === '"' || next === '\\') {
-          pos += 2
-          continue
-        }
-        return { valid: false, reason: `Invalid escape sequence "\\${next ?? ''}" in string` }
-      }
-      if (ch === quote) {
-        advance()
-        return null
-      }
-      if (ch.charCodeAt(0) < 32) {
-        return { valid: false, reason: 'Control character in string' }
-      }
-      advance()
-    }
-    return { valid: false, reason: 'Unterminated string' }
-  }
-
-  function parseNumber(): ValidationResult | null {
-    const start = pos
-    if (peek() === '-') advance()
-    if (pos >= input.length || !/[0-9]/.test(peek())) {
-      pos = start
+    if (ch === quote) {
+      advance(c)
       return null
     }
-    if (peek() === '0' && pos + 1 < input.length && /[0-9]/.test(input[pos + 1])) {
-      return { valid: false, reason: 'Leading zeros not allowed in numbers' }
+    if (ch.charCodeAt(0) < 32) {
+      return invalid('Control character in string')
     }
-    while (pos < input.length && /[0-9]/.test(peek())) advance()
-    if (peek() === '.') {
-      advance()
-      if (!/[0-9]/.test(peek())) {
-        return { valid: false, reason: 'Invalid number: expected digit after decimal point' }
+    advance(c)
+  }
+  return invalid('Unterminated string')
+}
+
+function parseFraction(c: Cursor): Failure {
+  if (peek(c) !== '.') return null
+  advance(c)
+  if (!/[0-9]/.test(peek(c))) {
+    return invalid('Invalid number: expected digit after decimal point')
+  }
+  skipDigits(c)
+  return null
+}
+
+function parseExponent(c: Cursor): Failure {
+  if (peek(c) !== 'e' && peek(c) !== 'E') return null
+  advance(c)
+  if (peek(c) === '-' || peek(c) === '+') advance(c)
+  if (!/[0-9]/.test(peek(c))) {
+    return invalid('Invalid number: expected digit in exponent')
+  }
+  skipDigits(c)
+  return null
+}
+
+function parseNumber(c: Cursor): Failure {
+  const start = c.pos
+  if (peek(c) === '-') advance(c)
+  if (c.pos >= c.input.length || !/[0-9]/.test(peek(c))) {
+    c.pos = start
+    return null
+  }
+  if (peek(c) === '0' && c.pos + 1 < c.input.length && /[0-9]/.test(c.input[c.pos + 1])) {
+    return invalid('Leading zeros not allowed in numbers')
+  }
+  skipDigits(c)
+  return parseFraction(c) ?? parseExponent(c)
+}
+
+function regexCharClassState(ch: string, inCharClass: boolean): boolean {
+  if (ch === '[' && !inCharClass) return true
+  if (ch === ']' && inCharClass) return false
+  return inCharClass
+}
+
+function skipRegexFlags(c: Cursor): void {
+  while (c.pos < c.input.length && /[gimsuydv]/.test(peek(c))) {
+    advance(c)
+  }
+}
+
+function isRegexControlChar(ch: string): boolean {
+  return ch.charCodeAt(0) < 32 && ch !== '\t'
+}
+
+function parseRegex(c: Cursor): Failure {
+  advance(c)
+  if (peek(c) === '/' || peek(c) === '*') {
+    return invalid('Empty or comment-like regex pattern')
+  }
+  let inCharClass = false
+  while (c.pos < c.input.length) {
+    const ch = c.input[c.pos]
+    if (ch === '\\') {
+      if (c.pos + 1 >= c.input.length) {
+        return invalid('Unterminated escape in regex')
       }
-      while (pos < input.length && /[0-9]/.test(peek())) advance()
+      c.pos += 2
+      continue
     }
-    if (peek() === 'e' || peek() === 'E') {
-      advance()
-      if (peek() === '-' || peek() === '+') advance()
-      if (!/[0-9]/.test(peek())) {
-        return { valid: false, reason: 'Invalid number: expected digit in exponent' }
-      }
-      while (pos < input.length && /[0-9]/.test(peek())) advance()
+    if (ch === '/' && !inCharClass) {
+      advance(c)
+      skipRegexFlags(c)
+      return null
+    }
+    if (isRegexControlChar(ch)) {
+      return invalid('Control character in regex')
+    }
+    inCharClass = regexCharClassState(ch, inCharClass)
+    c.pos++
+  }
+  return invalid('Unterminated regex literal')
+}
+
+function parseObjectKey(c: Cursor): Failure {
+  skipWhitespace(c)
+  const ch = peek(c)
+  if (isQuoteChar(ch)) {
+    return parseString(c)
+  }
+  if (/[a-zA-Z_]/.test(ch)) {
+    while (c.pos < c.input.length && /[a-zA-Z0-9_]/.test(peek(c))) {
+      advance(c)
     }
     return null
   }
+  return invalid('Expected object key (identifier or string)')
+}
 
-  function parseRegex(): ValidationResult | null {
-    advance()
-    if (peek() === '/' || peek() === '*') {
-      return { valid: false, reason: 'Empty or comment-like regex pattern' }
-    }
-    let inCharClass = false
-    while (pos < input.length) {
-      const ch = input[pos]
-      if (ch === '\\') {
-        if (pos + 1 >= input.length) {
-          return { valid: false, reason: 'Unterminated escape in regex' }
-        }
-        pos += 2
-        continue
-      }
-      if (ch === '[' && !inCharClass) {
-        inCharClass = true
-        pos++
-        continue
-      }
-      if (ch === ']' && inCharClass) {
-        inCharClass = false
-        pos++
-        continue
-      }
-      if (ch === '/' && !inCharClass) {
-        advance()
-        while (pos < input.length && /[gimsuydv]/.test(peek())) {
-          advance()
-        }
-        return null
-      }
-      if (ch.charCodeAt(0) < 32 && ch !== '\t') {
-        return { valid: false, reason: 'Control character in regex' }
-      }
-      pos++
-    }
-    return { valid: false, reason: 'Unterminated regex literal' }
+function parseObjectEntry(c: Cursor): Failure {
+  const keyErr = parseObjectKey(c)
+  if (keyErr) return keyErr
+  skipWhitespace(c)
+  if (peek(c) !== ':') {
+    return invalid('Expected ":" after object key')
+  }
+  advance(c)
+  return parseArg(c)
+}
+
+function parseTrailingItems(
+  c: Cursor,
+  close: string,
+  parseItem: (c: Cursor) => Failure,
+): Failure {
+  while (peek(c) === ',') {
+    advance(c)
+    skipWhitespace(c)
+    if (peek(c) === close) break
+    const err = parseItem(c)
+    if (err) return err
+    skipWhitespace(c)
+  }
+  return null
+}
+
+function parseDelimited(
+  c: Cursor,
+  close: string,
+  parseItem: (c: Cursor) => Failure,
+  closeReason: string,
+): Failure {
+  advance(c)
+  skipWhitespace(c)
+  if (peek(c) === close) {
+    advance(c)
+    return null
+  }
+  const firstErr = parseItem(c)
+  if (firstErr) return firstErr
+  skipWhitespace(c)
+  const restErr = parseTrailingItems(c, close, parseItem)
+  if (restErr) return restErr
+  if (peek(c) !== close) {
+    return invalid(closeReason)
+  }
+  advance(c)
+  return null
+}
+
+function parseObject(c: Cursor): Failure {
+  return parseDelimited(c, '}', parseObjectEntry, 'Expected "}" to close object')
+}
+
+function parseArray(c: Cursor): Failure {
+  return parseDelimited(c, ']', parseArg, 'Expected "]" to close array')
+}
+
+function checkArgPrefix(ch: string): Failure {
+  if (ch === '}') {
+    return invalid('Unexpected "}" in directive args')
+  }
+  if (ch === '`') {
+    return invalid('Template literals not allowed in directive args')
+  }
+  if (ch !== '' && ch.charCodeAt(0) < 32) {
+    return invalid('Control character not allowed outside strings')
+  }
+  return null
+}
+
+const BOOLEAN_LITERALS = ['true', 'false']
+
+const REJECTED_KEYWORDS: Array<[string, string]> = [
+  ['NaN', 'NaN not allowed'],
+  ['Infinity', 'Infinity not allowed'],
+  ['null', 'null not allowed as argument value'],
+]
+
+function matchBooleanLiteral(c: Cursor): number {
+  for (const word of BOOLEAN_LITERALS) {
+    if (!c.input.startsWith(word, c.pos)) continue
+    const after = c.input[c.pos + word.length]
+    if (!after || !/[a-zA-Z0-9_]/.test(after)) return word.length
+  }
+  return 0
+}
+
+function parseBareArg(c: Cursor, ch: string): Failure {
+  const boolLength = matchBooleanLiteral(c)
+  if (boolLength > 0) {
+    c.pos += boolLength
+    return null
   }
 
-  function parseObjectKey(): ValidationResult | null {
-    skipWhitespace()
-    const ch = peek()
-    if (ch === '"' || ch === "'") {
-      return parseString()
-    }
-    if (/[a-zA-Z_]/.test(ch)) {
-      while (pos < input.length && /[a-zA-Z0-9_]/.test(peek())) {
-        advance()
-      }
-      return null
-    }
-    return { valid: false, reason: 'Expected object key (identifier or string)' }
+  const rejected = REJECTED_KEYWORDS.find(([word]) => c.input.startsWith(word, c.pos))
+  if (rejected) return invalid(rejected[1])
+
+  if (ch === '+') {
+    return invalid('"+" prefix not allowed on numbers')
   }
 
-  function parseArg(): ValidationResult | null {
-    skipWhitespace()
-    const ch = peek()
-
-    if (ch === '}') {
-      return { valid: false, reason: 'Unexpected "}" in directive args' }
-    }
-    if (ch === '`') {
-      return { valid: false, reason: 'Template literals not allowed in directive args' }
-    }
-    if (ch !== '' && ch.charCodeAt(0) < 32) {
-      return { valid: false, reason: 'Control character not allowed outside strings' }
-    }
-
-    if (ch === '"' || ch === "'") {
-      return parseString()
-    }
-
-    if (ch === '/') {
-      return parseRegex()
-    }
-
-    if (ch === '{') {
-      advance()
-      skipWhitespace()
-      if (peek() === '}') {
-        advance()
-        return null
-      }
-      const keyErr = parseObjectKey()
-      if (keyErr) return keyErr
-      skipWhitespace()
-      if (peek() !== ':') {
-        return { valid: false, reason: 'Expected ":" after object key' }
-      }
-      advance()
-      const valErr = parseArg()
-      if (valErr) return valErr
-      skipWhitespace()
-      while (peek() === ',') {
-        advance()
-        skipWhitespace()
-        if (peek() === '}') break
-        const nextKeyErr = parseObjectKey()
-        if (nextKeyErr) return nextKeyErr
-        skipWhitespace()
-        if (peek() !== ':') {
-          return { valid: false, reason: 'Expected ":" after object key' }
-        }
-        advance()
-        const nextValErr = parseArg()
-        if (nextValErr) return nextValErr
-        skipWhitespace()
-      }
-      if (peek() !== '}') {
-        return { valid: false, reason: 'Expected "}" to close object' }
-      }
-      advance()
-      return null
-    }
-
-    if (ch === '[') {
-      advance()
-      skipWhitespace()
-      if (peek() === ']') {
-        advance()
-        return null
-      }
-      const firstErr = parseArg()
-      if (firstErr) return firstErr
-      skipWhitespace()
-      while (peek() === ',') {
-        advance()
-        skipWhitespace()
-        if (peek() === ']') break
-        const elemErr = parseArg()
-        if (elemErr) return elemErr
-        skipWhitespace()
-      }
-      if (peek() !== ']') {
-        return { valid: false, reason: 'Expected "]" to close array' }
-      }
-      advance()
-      return null
-    }
-
-    if (ch === '-' || /[0-9]/.test(ch)) {
-      return parseNumber()
-    }
-
-    if (input.startsWith('true', pos)) {
-      const after = input[pos + 4]
-      if (!after || !/[a-zA-Z0-9_]/.test(after)) {
-        pos += 4
-        return null
-      }
-    }
-    if (input.startsWith('false', pos)) {
-      const after = input[pos + 5]
-      if (!after || !/[a-zA-Z0-9_]/.test(after)) {
-        pos += 5
-        return null
-      }
-    }
-
-    if (input.startsWith('NaN', pos)) {
-      return { valid: false, reason: 'NaN not allowed' }
-    }
-    if (input.startsWith('Infinity', pos)) {
-      return { valid: false, reason: 'Infinity not allowed' }
-    }
-    if (input.startsWith('null', pos)) {
-      return { valid: false, reason: 'null not allowed as argument value' }
-    }
-    if (ch === '+') {
-      return { valid: false, reason: '"+" prefix not allowed on numbers' }
-    }
-
-    if (/[a-zA-Z_]/.test(ch)) {
-      return { valid: false, reason: 'Identifiers not allowed as argument values' }
-    }
-
-    return { valid: false, reason: `Unexpected character "${ch}"` }
+  if (/[a-zA-Z_]/.test(ch)) {
+    return invalid('Identifiers not allowed as argument values')
   }
 
-  while (pos < input.length) {
-    skipWhitespace()
-    if (pos >= input.length) break
+  return invalid(`Unexpected character "${ch}"`)
+}
 
-    if (peek() !== '.') {
-      return { valid: false, reason: `Expected "." at position ${pos}, got "${peek()}"` }
-    }
-    advance()
+const ARG_PARSERS = new Map<string, (c: Cursor) => Failure>([
+  ['"', parseString],
+  ["'", parseString],
+  ['/', parseRegex],
+  ['{', parseObject],
+  ['[', parseArray],
+  ['-', parseNumber],
+])
 
-    if (!/[a-zA-Z_]/.test(peek())) {
-      return { valid: false, reason: `Expected method name after "." at position ${pos}` }
-    }
+function parseArg(c: Cursor): Failure {
+  skipWhitespace(c)
+  const ch = peek(c)
 
-    let ident = ''
-    while (pos < input.length && /[a-zA-Z0-9_]/.test(peek())) {
-      ident += advance()
-    }
+  const prefixErr = checkArgPrefix(ch)
+  if (prefixErr) return prefixErr
 
-    if (!ALLOWED_ZOD_METHODS.has(ident)) {
-      return { valid: false, reason: `Unknown zod method: ${ident}` }
-    }
+  const parser = ARG_PARSERS.get(ch)
+  if (parser) return parser(c)
 
-    skipWhitespace()
+  if (/[0-9]/.test(ch)) return parseNumber(c)
 
-    if (peek() !== '(') {
-      return { valid: false, reason: `Expected "(" after method "${ident}"` }
-    }
-    advance()
+  return parseBareArg(c, ch)
+}
 
-    skipWhitespace()
+function readMethodName(c: Cursor): string | Invalid {
+  if (peek(c) !== '.') {
+    return invalid(`Expected "." at position ${c.pos}, got "${peek(c)}"`)
+  }
+  advance(c)
 
-    let argCount = 0
-    if (peek() !== ')') {
-      const argErr = parseArg()
-      if (argErr) return argErr
-      argCount = 1
-      skipWhitespace()
-      while (peek() === ',') {
-        advance()
-        skipWhitespace()
-        if (peek() === ')') break
-        const nextArgErr = parseArg()
-        if (nextArgErr) return nextArgErr
-        argCount++
-        skipWhitespace()
-      }
-    }
+  if (!/[a-zA-Z_]/.test(peek(c))) {
+    return invalid(`Expected method name after "." at position ${c.pos}`)
+  }
 
-    if (peek() !== ')') {
-      return { valid: false, reason: `Expected ")" to close method "${ident}"` }
-    }
-    advance()
+  let ident = ''
+  while (c.pos < c.input.length && /[a-zA-Z0-9_]/.test(peek(c))) {
+    ident += advance(c)
+  }
 
-    const arity = METHOD_ARITY[ident]
-    if (arity) {
-      const [minArgs, maxArgs] = arity
-      if (argCount < minArgs || argCount > maxArgs) {
-        if (minArgs === maxArgs) {
-          return { valid: false, reason: `Method "${ident}" expects ${minArgs} argument(s), got ${argCount}` }
-        }
-        return { valid: false, reason: `Method "${ident}" expects ${minArgs}-${maxArgs} arguments, got ${argCount}` }
-      }
-    }
+  if (!ALLOWED_ZOD_METHODS.has(ident)) {
+    return invalid(`Unknown zod method: ${ident}`)
+  }
+  return ident
+}
 
-    methods.push(ident)
-    chainCount++
-    if (chainCount > MAX_CHAIN_DEPTH) {
-      return { valid: false, reason: 'Directive exceeds maximum chain depth' }
+function parseCallArgs(c: Cursor, ident: string): number | Invalid {
+  skipWhitespace(c)
+
+  if (peek(c) !== '(') {
+    return invalid(`Expected "(" after method "${ident}"`)
+  }
+  advance(c)
+
+  skipWhitespace(c)
+
+  let argCount = 0
+  const countedArg = (cur: Cursor): Failure => {
+    const err = parseArg(cur)
+    if (!err) argCount++
+    return err
+  }
+
+  if (peek(c) !== ')') {
+    const argErr = countedArg(c)
+    if (argErr) return argErr
+    skipWhitespace(c)
+    const restErr = parseTrailingItems(c, ')', countedArg)
+    if (restErr) return restErr
+  }
+
+  if (peek(c) !== ')') {
+    return invalid(`Expected ")" to close method "${ident}"`)
+  }
+  advance(c)
+  return argCount
+}
+
+function checkArity(ident: string, argCount: number): Failure {
+  const arity = METHOD_ARITY[ident]
+  if (!arity) return null
+  const [minArgs, maxArgs] = arity
+  if (argCount >= minArgs && argCount <= maxArgs) return null
+  if (minArgs === maxArgs) {
+    return invalid(`Method "${ident}" expects ${minArgs} argument(s), got ${argCount}`)
+  }
+  return invalid(`Method "${ident}" expects ${minArgs}-${maxArgs} arguments, got ${argCount}`)
+}
+
+function parseMethodCall(c: Cursor): string | Invalid {
+  const ident = readMethodName(c)
+  if (typeof ident !== 'string') return ident
+
+  const argCount = parseCallArgs(c, ident)
+  if (typeof argCount !== 'number') return argCount
+
+  return checkArity(ident, argCount) ?? ident
+}
+
+function checkDirectiveInput(raw: string): Failure {
+  if (raw.length > MAX_DIRECTIVE_LENGTH) {
+    return invalid('Directive exceeds maximum length')
+  }
+  const input = raw.trim()
+  if (input.length === 0) {
+    return invalid('Empty directive')
+  }
+  if (input[0] !== '.') {
+    return invalid('Directive must start with "."')
+  }
+  return null
+}
+
+export function validateDirective(raw: string): ValidationResult {
+  const inputErr = checkDirectiveInput(raw)
+  if (inputErr) return inputErr
+
+  const c: Cursor = { input: raw.trim(), pos: 0 }
+  const methods: string[] = []
+
+  while (c.pos < c.input.length) {
+    skipWhitespace(c)
+    if (c.pos >= c.input.length) break
+
+    const method = parseMethodCall(c)
+    if (typeof method !== 'string') return method
+
+    methods.push(method)
+    if (methods.length > MAX_CHAIN_DEPTH) {
+      return invalid('Directive exceeds maximum chain depth')
     }
   }
 
-  if (chainCount === 0) {
-    return { valid: false, reason: 'No method calls found' }
+  if (methods.length === 0) {
+    return invalid('No method calls found')
   }
 
   return { valid: true, methods }

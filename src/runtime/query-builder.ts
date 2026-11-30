@@ -46,6 +46,215 @@ const UNIQUE_WHERE_METHODS: Set<QueryMethod> = new Set([
   "findUniqueOrThrow",
 ]);
 
+function assertShapeKeysAllowed(method: QueryMethod, shape: ShapeConfig): void {
+  const allowed = METHOD_ALLOWED_ARGS[method];
+
+  for (const key of Object.keys(shape)) {
+    if (!SHAPE_CONFIG_KEYS.has(key)) {
+      throw new ShapeError(`Unknown shape config key "${key}"`);
+    }
+
+    if (!allowed.has(key)) {
+      throw new ShapeError(`Arg "${key}" not allowed for method "${method}"`);
+    }
+  }
+}
+
+function assertGroupByFieldsInBy(
+  fields: string[],
+  bySet: Set<string>,
+  label: string,
+): void {
+  for (const fieldName of fields) {
+    if (!bySet.has(fieldName)) {
+      throw new ShapeError(
+        `${label} field "${fieldName}" must be included in "by" for groupBy`,
+      );
+    }
+  }
+}
+
+function assertGroupByShape(shape: ShapeConfig): void {
+  if (!shape.by) {
+    throw new ShapeError('groupBy shape must define "by"');
+  }
+
+  if (shape.include || shape.select) {
+    throw new ShapeError('groupBy does not support "include" or "select"');
+  }
+
+  if (shape.orderBy && (shape.orderBy as unknown) !== true) {
+    const orderFields = Object.keys(shape.orderBy).filter(
+      (fieldName) => fieldName !== "_count",
+    );
+    assertGroupByFieldsInBy(orderFields, new Set(shape.by), "orderBy");
+  }
+
+  if (shape.having) {
+    assertGroupByFieldsInBy(
+      Object.keys(shape.having),
+      new Set(shape.by),
+      "having",
+    );
+  }
+}
+
+function assertMethodShapeRequirements(
+  method: QueryMethod,
+  shape: ShapeConfig,
+): void {
+  if (UNIQUE_WHERE_METHODS.has(method) && !shape.where) {
+    throw new ShapeError(`${method} shape must define "where"`);
+  }
+
+  if (method === "groupBy") {
+    assertGroupByShape(shape);
+    return;
+  }
+
+  if (method === "aggregate" && (shape.include || shape.select)) {
+    throw new ShapeError('aggregate does not support "include" or "select"');
+  }
+
+  if (method === "count" && shape.include) {
+    throw new ShapeError('count does not support "include"');
+  }
+}
+
+function wrapGroupByOrderSchema(
+  groupByOrderFields: Record<string, z.ZodTypeAny>,
+): z.ZodTypeAny {
+  const singleSchema = strictObjectRequiringOne(
+    groupByOrderFields,
+    "orderBy must specify at least one field",
+  );
+
+  return z
+    .union([
+      singleSchema,
+      z.preprocess(coerceToArray, z.array(singleSchema).min(1)),
+    ])
+    .optional();
+}
+
+function buildGroupByCountOrderSchema(
+  model: string,
+  config: unknown,
+  bySet: Set<string>,
+  sortEnum: z.ZodEnum<any>,
+): z.ZodTypeAny {
+  if (config === true) return sortEnum.optional();
+
+  if (!isPlainObject(config)) {
+    throw new ShapeError(
+      `groupBy orderBy "_count" config on model "${model}" must be true or an object of by-fields`,
+    );
+  }
+
+  if (Object.keys(config).length === 0) {
+    throw new ShapeError(
+      `Empty groupBy orderBy "_count" config on model "${model}". Define at least one by-field.`,
+    );
+  }
+
+  const countFields: Record<string, z.ZodTypeAny> = {};
+
+  for (const [countField, countConfig] of Object.entries(config)) {
+    if (countConfig !== true) {
+      throw new ShapeError(
+        `groupBy orderBy "_count.${countField}" config on model "${model}" must be true`,
+      );
+    }
+
+    if (!bySet.has(countField)) {
+      throw new ShapeError(
+        `orderBy _count field "${countField}" must be included in "by" for groupBy`,
+      );
+    }
+
+    countFields[countField] = sortEnum.optional();
+  }
+
+  return strictObjectRequiringOne(
+    countFields,
+    "orderBy._count must specify at least one field",
+  ).optional();
+}
+
+function assertGroupByOrderField(
+  model: string,
+  fieldName: string,
+  config: unknown,
+  bySet: Set<string>,
+): void {
+  if (config !== true) {
+    throw new ShapeError(
+      `groupBy orderBy field "${fieldName}" config on model "${model}" must be true`,
+    );
+  }
+
+  if (!bySet.has(fieldName)) {
+    throw new ShapeError(
+      `orderBy field "${fieldName}" must be included in "by" for groupBy`,
+    );
+  }
+}
+
+function buildGroupByOrderBySchema(
+  model: string,
+  orderBy: unknown,
+  by: string[],
+  sortEnum: z.ZodEnum<any>,
+): z.ZodTypeAny {
+  const bySet = new Set(by);
+
+  if ((orderBy as unknown) === true) {
+    const groupByOrderFields: Record<string, z.ZodTypeAny> = {};
+
+    for (const field of by) {
+      groupByOrderFields[field] = sortEnum.optional();
+    }
+
+    groupByOrderFields._count = sortEnum.optional();
+
+    return wrapGroupByOrderSchema(groupByOrderFields);
+  }
+
+  if (!isPlainObject(orderBy)) {
+    throw new ShapeError(
+      `groupBy orderBy shape on model "${model}" must be true or an object of fields`,
+    );
+  }
+
+  if (Object.keys(orderBy).length === 0) {
+    throw new ShapeError(
+      `Empty groupBy orderBy config on model "${model}". Define at least one field.`,
+    );
+  }
+
+  const groupByOrderFields: Record<string, z.ZodTypeAny> = {};
+
+  for (const [fieldName, config] of Object.entries(orderBy)) {
+    if (fieldName === "_count") {
+      groupByOrderFields._count = buildGroupByCountOrderSchema(
+        model,
+        config,
+        bySet,
+        sortEnum,
+      );
+      continue;
+    }
+
+    assertGroupByOrderField(model, fieldName, config, bySet);
+
+    groupByOrderFields[fieldName] = sortEnum.optional();
+  }
+
+  return wrapGroupByOrderSchema(groupByOrderFields);
+}
+
+const AGGREGATE_SHAPE_KEYS = ["_avg", "_sum", "_min", "_max"] as const;
+
 export function createQueryBuilder(
   typeMap: TypeMap,
   enumMap: EnumMap,
@@ -80,67 +289,8 @@ export function createQueryBuilder(
   }
 
   function validateShapeArgs(method: QueryMethod, shape: ShapeConfig): void {
-    const allowed = METHOD_ALLOWED_ARGS[method];
-
-    for (const key of Object.keys(shape)) {
-      if (!SHAPE_CONFIG_KEYS.has(key)) {
-        throw new ShapeError(`Unknown shape config key "${key}"`);
-      }
-
-      if (!allowed.has(key)) {
-        throw new ShapeError(`Arg "${key}" not allowed for method "${method}"`);
-      }
-    }
-
-    if (UNIQUE_WHERE_METHODS.has(method) && !shape.where) {
-      throw new ShapeError(`${method} shape must define "where"`);
-    }
-
-    if (method === "groupBy" && !shape.by) {
-      throw new ShapeError('groupBy shape must define "by"');
-    }
-
-    if (method === "groupBy" && (shape.include || shape.select)) {
-      throw new ShapeError('groupBy does not support "include" or "select"');
-    }
-
-    if (method === "aggregate" && (shape.include || shape.select)) {
-      throw new ShapeError('aggregate does not support "include" or "select"');
-    }
-
-    if (method === "count" && shape.include) {
-      throw new ShapeError('count does not support "include"');
-    }
-
-    if (
-      method === "groupBy" &&
-      shape.orderBy &&
-      (shape.orderBy as unknown) !== true
-    ) {
-      const bySet = new Set(shape.by);
-
-      for (const fieldName of Object.keys(shape.orderBy)) {
-        if (fieldName === "_count") continue;
-
-        if (!bySet.has(fieldName)) {
-          throw new ShapeError(
-            `orderBy field "${fieldName}" must be included in "by" for groupBy`,
-          );
-        }
-      }
-    }
-
-    if (method === "groupBy" && shape.having) {
-      const bySet = new Set(shape.by);
-
-      for (const fieldName of Object.keys(shape.having)) {
-        if (!bySet.has(fieldName)) {
-          throw new ShapeError(
-            `having field "${fieldName}" must be included in "by" for groupBy`,
-          );
-        }
-      }
-    }
+    assertShapeKeysAllowed(method, shape);
+    assertMethodShapeRequirements(method, shape);
   }
 
   function validateUniqueWhere(
@@ -175,160 +325,60 @@ export function createQueryBuilder(
     return shapeOrFn as ShapeConfig;
   }
 
-  function buildGroupByOrderBySchema(
-    model: string,
-    orderBy: unknown,
-    by: string[],
-    sortEnum: z.ZodEnum<any>,
-  ): z.ZodTypeAny {
-    const bySet = new Set(by);
-
-    if ((orderBy as unknown) === true) {
-      const groupByOrderFields: Record<string, z.ZodTypeAny> = {};
-
-      for (const field of by) {
-        groupByOrderFields[field] = sortEnum.optional();
-      }
-
-      groupByOrderFields._count = sortEnum.optional();
-
-      const singleSchema = strictObjectRequiringOne(
-        groupByOrderFields,
-        "orderBy must specify at least one field",
-      );
-
-      return z
-        .union([
-          singleSchema,
-          z.preprocess(coerceToArray, z.array(singleSchema).min(1)),
-        ])
-        .optional();
-    }
-
-    if (!isPlainObject(orderBy)) {
-      throw new ShapeError(
-        `groupBy orderBy shape on model "${model}" must be true or an object of fields`,
-      );
-    }
-
-    if (Object.keys(orderBy).length === 0) {
-      throw new ShapeError(
-        `Empty groupBy orderBy config on model "${model}". Define at least one field.`,
-      );
-    }
-
-    const groupByOrderFields: Record<string, z.ZodTypeAny> = {};
-
-    for (const [fieldName, config] of Object.entries(orderBy)) {
-      if (fieldName === "_count") {
-        if (config === true) {
-          groupByOrderFields._count = sortEnum.optional();
-        } else if (isPlainObject(config)) {
-          if (Object.keys(config).length === 0) {
-            throw new ShapeError(
-              `Empty groupBy orderBy "_count" config on model "${model}". Define at least one by-field.`,
-            );
-          }
-
-          const countFields: Record<string, z.ZodTypeAny> = {};
-
-          for (const [countField, countConfig] of Object.entries(config)) {
-            if (countConfig !== true) {
-              throw new ShapeError(
-                `groupBy orderBy "_count.${countField}" config on model "${model}" must be true`,
-              );
-            }
-
-            if (!bySet.has(countField)) {
-              throw new ShapeError(
-                `orderBy _count field "${countField}" must be included in "by" for groupBy`,
-              );
-            }
-
-            countFields[countField] = sortEnum.optional();
-          }
-
-          groupByOrderFields._count = strictObjectRequiringOne(
-            countFields,
-            "orderBy._count must specify at least one field",
-          ).optional();
-        } else {
-          throw new ShapeError(
-            `groupBy orderBy "_count" config on model "${model}" must be true or an object of by-fields`,
-          );
-        }
-
-        continue;
-      }
-
-      if (config !== true) {
-        throw new ShapeError(
-          `groupBy orderBy field "${fieldName}" config on model "${model}" must be true`,
-        );
-      }
-
-      if (!bySet.has(fieldName)) {
-        throw new ShapeError(
-          `orderBy field "${fieldName}" must be included in "by" for groupBy`,
-        );
-      }
-
-      groupByOrderFields[fieldName] = sortEnum.optional();
-    }
-
-    const singleSchema = strictObjectRequiringOne(
-      groupByOrderFields,
-      "orderBy must specify at least one field",
-    );
-
-    return z
-      .union([
-        singleSchema,
-        z.preprocess(coerceToArray, z.array(singleSchema).min(1)),
-      ])
-      .optional();
-  }
-
-  function buildShapeZodSchema(
+  function buildShapeWhere(
     model: string,
     method: QueryMethod,
     shape: ShapeConfig,
-  ): BuiltShape {
-    validateShapeArgs(method, shape);
-    validateUniqueWhere(model, method, shape);
+    schemaFields: Record<string, z.ZodTypeAny>,
+  ): { forcedWhere: WhereForced; forcedOnlyWhereKeys: Set<string> } {
+    if (!shape.where) {
+      return {
+        forcedWhere: EMPTY_WHERE_FORCED,
+        forcedOnlyWhereKeys: new Set<string>(),
+      };
+    }
 
-    const schemaFields: Record<string, z.ZodTypeAny> = {};
-    let forcedWhere: WhereForced = EMPTY_WHERE_FORCED;
-    let forcedOnlyWhereKeys = new Set<string>();
+    if (Object.keys(shape.where).length === 0) {
+      throw new ShapeError(
+        `Empty "where" in shape for model "${model}" method "${method}". Define at least one field.`,
+      );
+    }
+
+    const builtWhere = UNIQUE_WHERE_METHODS.has(method)
+      ? whereBuilder.buildUniqueWhereSchema(model, shape.where)
+      : whereBuilder.buildWhereSchema(model, shape.where);
+
+    if (!builtWhere.schema && !hasWhereForced(builtWhere.forced)) {
+      throw new ShapeError(
+        `"where" in shape for model "${model}" method "${method}" produced no schema and no forced conditions.`,
+      );
+    }
+
+    if (builtWhere.schema) {
+      schemaFields.where = builtWhere.schema;
+    }
+
+    return {
+      forcedWhere: builtWhere.forced,
+      forcedOnlyWhereKeys: builtWhere.forcedOnlyKeys,
+    };
+  }
+
+  function buildShapeProjection(
+    model: string,
+    method: QueryMethod,
+    shape: ShapeConfig,
+    schemaFields: Record<string, z.ZodTypeAny>,
+  ): {
+    forcedIncludeTree: Record<string, ForcedTree>;
+    forcedSelectTree: Record<string, ForcedTree>;
+    forcedIncludeCountWhere: Record<string, WhereForced>;
+    forcedSelectCountWhere: Record<string, WhereForced>;
+  } {
     let forcedIncludeTree: Record<string, ForcedTree> = {};
     let forcedSelectTree: Record<string, ForcedTree> = {};
     let forcedIncludeCountWhere: Record<string, WhereForced> = {};
     let forcedSelectCountWhere: Record<string, WhereForced> = {};
-
-    if (shape.where) {
-      if (Object.keys(shape.where).length === 0) {
-        throw new ShapeError(
-          `Empty "where" in shape for model "${model}" method "${method}". Define at least one field.`,
-        );
-      }
-
-      const builtWhere = UNIQUE_WHERE_METHODS.has(method)
-        ? whereBuilder.buildUniqueWhereSchema(model, shape.where)
-        : whereBuilder.buildWhereSchema(model, shape.where);
-
-      if (!builtWhere.schema && !hasWhereForced(builtWhere.forced)) {
-        throw new ShapeError(
-          `"where" in shape for model "${model}" method "${method}" produced no schema and no forced conditions.`,
-        );
-      }
-
-      if (builtWhere.schema) {
-        schemaFields.where = builtWhere.schema;
-      }
-
-      forcedWhere = builtWhere.forced;
-      forcedOnlyWhereKeys = builtWhere.forcedOnlyKeys;
-    }
 
     if (shape.include) {
       const result = projectionBuilder.buildIncludeSchema(model, shape.include);
@@ -351,29 +401,46 @@ export function createQueryBuilder(
       }
     }
 
-    if (shape.orderBy) {
-      if (method === "groupBy" && shape.by) {
-        const sortEnum = z.enum(["asc", "desc"]);
-        schemaFields.orderBy = buildGroupByOrderBySchema(
-          model,
-          shape.orderBy,
-          shape.by,
-          sortEnum,
-        );
-      } else {
-        if ((shape.orderBy as unknown) === true) {
-          throw new ShapeError(
-            `Shape config "orderBy: true" is only supported for groupBy. Define an object of allowed fields.`,
-          );
-        }
+    return {
+      forcedIncludeTree,
+      forcedSelectTree,
+      forcedIncludeCountWhere,
+      forcedSelectCountWhere,
+    };
+  }
 
-        schemaFields.orderBy = argsBuilder.buildOrderBySchema(
-          model,
-          shape.orderBy as Record<string, OrderByFieldConfig>,
-        );
-      }
+  function buildShapeOrderBy(
+    model: string,
+    method: QueryMethod,
+    shape: ShapeConfig,
+  ): z.ZodTypeAny {
+    if (method === "groupBy" && shape.by) {
+      const sortEnum = z.enum(["asc", "desc"]);
+      return buildGroupByOrderBySchema(
+        model,
+        shape.orderBy,
+        shape.by,
+        sortEnum,
+      );
     }
 
+    if ((shape.orderBy as unknown) === true) {
+      throw new ShapeError(
+        `Shape config "orderBy: true" is only supported for groupBy. Define an object of allowed fields.`,
+      );
+    }
+
+    return argsBuilder.buildOrderBySchema(
+      model,
+      shape.orderBy as Record<string, OrderByFieldConfig>,
+    );
+  }
+
+  function addShapePagingFields(
+    model: string,
+    shape: ShapeConfig,
+    schemaFields: Record<string, z.ZodTypeAny>,
+  ): void {
     if (shape.cursor) {
       schemaFields.cursor = argsBuilder.buildCursorSchema(model, shape.cursor);
     }
@@ -396,7 +463,13 @@ export function createQueryBuilder(
         shape.distinct,
       );
     }
+  }
 
+  function addShapeAggregateFields(
+    model: string,
+    shape: ShapeConfig,
+    schemaFields: Record<string, z.ZodTypeAny>,
+  ): void {
     if (shape._count) {
       schemaFields._count = argsBuilder.buildCountFieldSchema(
         model,
@@ -405,36 +478,15 @@ export function createQueryBuilder(
       );
     }
 
-    if (shape._avg) {
-      schemaFields._avg = argsBuilder.buildAggregateFieldSchema(
-        model,
-        "_avg",
-        shape._avg,
-      );
-    }
-
-    if (shape._sum) {
-      schemaFields._sum = argsBuilder.buildAggregateFieldSchema(
-        model,
-        "_sum",
-        shape._sum,
-      );
-    }
-
-    if (shape._min) {
-      schemaFields._min = argsBuilder.buildAggregateFieldSchema(
-        model,
-        "_min",
-        shape._min,
-      );
-    }
-
-    if (shape._max) {
-      schemaFields._max = argsBuilder.buildAggregateFieldSchema(
-        model,
-        "_max",
-        shape._max,
-      );
+    for (const key of AGGREGATE_SHAPE_KEYS) {
+      const config = shape[key];
+      if (config) {
+        schemaFields[key] = argsBuilder.buildAggregateFieldSchema(
+          model,
+          key,
+          config,
+        );
+      }
     }
 
     if (shape.by) {
@@ -444,15 +496,43 @@ export function createQueryBuilder(
     if (shape.having) {
       schemaFields.having = argsBuilder.buildHavingSchema(model, shape.having);
     }
+  }
+
+  function buildShapeZodSchema(
+    model: string,
+    method: QueryMethod,
+    shape: ShapeConfig,
+  ): BuiltShape {
+    validateShapeArgs(method, shape);
+    validateUniqueWhere(model, method, shape);
+
+    const schemaFields: Record<string, z.ZodTypeAny> = {};
+
+    const { forcedWhere, forcedOnlyWhereKeys } = buildShapeWhere(
+      model,
+      method,
+      shape,
+      schemaFields,
+    );
+    const projection = buildShapeProjection(
+      model,
+      method,
+      shape,
+      schemaFields,
+    );
+
+    if (shape.orderBy) {
+      schemaFields.orderBy = buildShapeOrderBy(model, method, shape);
+    }
+
+    addShapePagingFields(model, shape, schemaFields);
+    addShapeAggregateFields(model, shape, schemaFields);
 
     return {
       zodSchema: z.object(schemaFields).strict(),
       forcedWhere,
       forcedOnlyWhereKeys,
-      forcedIncludeTree,
-      forcedSelectTree,
-      forcedIncludeCountWhere,
-      forcedSelectCountWhere,
+      ...projection,
     };
   }
 
@@ -529,6 +609,52 @@ export function createQueryBuilder(
       }
     }
 
+    function resolveSingleBuilt(opts?: {
+      ctx?: TCtx;
+      caller?: string;
+    }): BuiltShape {
+      if (typeof config === "function") {
+        const resolved = resolveAndValidateShape(config, opts?.ctx);
+        return buildShapeZodSchema(model, method, resolved);
+      }
+
+      return builtCache.get("_default")!;
+    }
+
+    function resolveNamedBuilt(
+      normalizedBody: unknown,
+      opts?: { ctx?: TCtx; caller?: string },
+    ): BuiltShape {
+      if (!isPlainObject(normalizedBody)) {
+        throw new ShapeError("Request body must be an object");
+      }
+
+      if ("caller" in (normalizedBody as Record<string, unknown>)) {
+        throw new CallerError(
+          "Pass caller via opts.caller, not in the request body.",
+        );
+      }
+
+      const namedConfig = config as Record<string, ShapeOrFn<TCtx>>;
+      const resolution = resolveGuardVariantKey({
+        kind: "named",
+        keys: Object.keys(namedConfig),
+        caller: opts?.caller,
+        reservedKeys: SHAPE_CONFIG_KEYS,
+      });
+
+      if (!resolution.ok) throwQueryVariantResolution(resolution);
+
+      const shapeOrFn = namedConfig[resolution.key];
+
+      if (typeof shapeOrFn === "function") {
+        const resolved = resolveAndValidateShape(shapeOrFn, opts?.ctx);
+        return buildShapeZodSchema(model, method, resolved);
+      }
+
+      return builtCache.get(resolution.key)!;
+    }
+
     const isUnique = UNIQUE_WHERE_METHODS.has(method);
 
     return {
@@ -540,45 +666,9 @@ export function createQueryBuilder(
         opts?: { ctx?: TCtx; caller?: string },
       ): Record<string, unknown> {
         const normalizedBody = body === undefined || body === null ? {} : body;
-        let built: BuiltShape;
-
-        if (isSingle) {
-          if (typeof config === "function") {
-            const resolved = resolveAndValidateShape(config, opts?.ctx);
-            built = buildShapeZodSchema(model, method, resolved);
-          } else {
-            built = builtCache.get("_default")!;
-          }
-        } else {
-          if (!isPlainObject(normalizedBody)) {
-            throw new ShapeError("Request body must be an object");
-          }
-
-          if ("caller" in (normalizedBody as Record<string, unknown>)) {
-            throw new CallerError(
-              "Pass caller via opts.caller, not in the request body.",
-            );
-          }
-
-          const namedConfig = config as Record<string, ShapeOrFn<TCtx>>;
-          const resolution = resolveGuardVariantKey({
-            kind: "named",
-            keys: Object.keys(namedConfig),
-            caller: opts?.caller,
-            reservedKeys: SHAPE_CONFIG_KEYS,
-          });
-
-          if (!resolution.ok) throwQueryVariantResolution(resolution);
-
-          const shapeOrFn = namedConfig[resolution.key];
-
-          if (typeof shapeOrFn === "function") {
-            const resolved = resolveAndValidateShape(shapeOrFn, opts?.ctx);
-            built = buildShapeZodSchema(model, method, resolved);
-          } else {
-            built = builtCache.get(resolution.key)!;
-          }
-        }
+        const built = isSingle
+          ? resolveSingleBuilt(opts)
+          : resolveNamedBuilt(normalizedBody, opts);
 
         const result = applyBuiltShape(
           built,

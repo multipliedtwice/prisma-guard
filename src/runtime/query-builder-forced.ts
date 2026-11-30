@@ -85,15 +85,11 @@ function tryInlineForcedField(
   return true
 }
 
-export function mergeWhereForced(
-  where: Record<string, unknown> | undefined,
-  forced: WhereForced,
-): Record<string, unknown> {
-  if (!hasWhereForced(forced)) return where ?? {}
-
-  let result: Record<string, unknown> = where ? deepClone(where) : {}
-
-  for (const [relName, opMap] of Object.entries(forced.relations)) {
+function mergeForcedRelations(
+  result: Record<string, unknown>,
+  relations: Record<string, Record<string, WhereForced>>,
+): void {
+  for (const [relName, opMap] of Object.entries(relations)) {
     if (!result[relName] || typeof result[relName] !== 'object') {
       result[relName] = {}
     }
@@ -107,46 +103,65 @@ export function mergeWhereForced(
       )
     }
   }
+}
 
-  if (Object.keys(forced.conditions).length > 0) {
-    const remaining: Record<string, unknown> = {}
+function mergeForcedNot(
+  result: Record<string, unknown>,
+  forcedValue: unknown,
+): void {
+  const existing = result.NOT
+  const forcedArr = Array.isArray(forcedValue)
+    ? forcedValue.map(deepClone)
+    : [deepClone(forcedValue)]
 
-    for (const [field, forcedValue] of Object.entries(forced.conditions)) {
-      if (field === 'NOT') {
-        const existing = result[field]
-        const forcedArr = Array.isArray(forcedValue)
-          ? forcedValue.map(deepClone)
-          : [deepClone(forcedValue)]
+  if (existing === undefined) {
+    result.NOT = forcedArr.length === 1 ? forcedArr[0] : forcedArr
+    return
+  }
 
-        if (existing === undefined) {
-          result[field] =
-            forcedArr.length === 1 ? forcedArr[0] : forcedArr
-        } else {
-          const existingArr = Array.isArray(existing)
-            ? existing
-            : [existing]
-          result[field] = [...existingArr, ...forcedArr]
-        }
+  const existingArr = Array.isArray(existing) ? existing : [existing]
+  result.NOT = [...existingArr, ...forcedArr]
+}
 
-        continue
-      }
+function mergeForcedConditions(
+  result: Record<string, unknown>,
+  conditions: Record<string, unknown>,
+): Record<string, unknown> {
+  const remaining: Record<string, unknown> = {}
 
-      const inlined = tryInlineForcedField(result, field, forcedValue)
-      if (!inlined) {
-        remaining[field] = deepClone(forcedValue)
-      }
+  for (const [field, forcedValue] of Object.entries(conditions)) {
+    if (field === 'NOT') {
+      mergeForcedNot(result, forcedValue)
+      continue
     }
 
-    if (Object.keys(remaining).length > 0) {
-      if (Object.keys(result).length === 0) {
-        result = remaining
-      } else {
-        result = { AND: [result, remaining] }
-      }
+    const inlined = tryInlineForcedField(result, field, forcedValue)
+    if (!inlined) {
+      remaining[field] = deepClone(forcedValue)
     }
   }
 
-  return result
+  return remaining
+}
+
+export function mergeWhereForced(
+  where: Record<string, unknown> | undefined,
+  forced: WhereForced,
+): Record<string, unknown> {
+  if (!hasWhereForced(forced)) return where ?? {}
+
+  const result: Record<string, unknown> = where ? deepClone(where) : {}
+
+  mergeForcedRelations(result, forced.relations)
+
+  if (Object.keys(forced.conditions).length === 0) return result
+
+  const remaining = mergeForcedConditions(result, forced.conditions)
+
+  if (Object.keys(remaining).length === 0) return result
+  if (Object.keys(result).length === 0) return remaining
+
+  return { AND: [result, remaining] }
 }
 
 function mergeUniqueValue(
@@ -209,135 +224,184 @@ export function mergeUniqueWhereForced(
   return result
 }
 
+function omitWhere(bodyObj: Record<string, unknown>): Record<string, unknown> {
+  const { where: _, ...rest } = bodyObj
+  return rest
+}
+
+function resolveForcedOnlyWhereBody(
+  bodyObj: Record<string, unknown>,
+  built: BuiltShape,
+  modelName?: string,
+): Record<string, unknown> {
+  const context = modelName ? ` on model "${modelName}"` : ''
+
+  if (!hasWhereForced(built.forcedWhere)) {
+    throw new ShapeError(`Guard shape does not allow "where"${context}`)
+  }
+
+  if (!isPlainObject(bodyObj.where)) {
+    throw new ShapeError(`Invalid "where"${context}: must be a plain object`)
+  }
+
+  const remaining = stripUniqueWhereForcedInput(
+    bodyObj.where as Record<string, unknown>,
+    built.forcedWhere,
+  )
+
+  if (Object.keys(remaining).length > 0) {
+    throw new ShapeError(
+      `Guard shape where${context} contains only forced conditions. Client where input is not accepted.`,
+    )
+  }
+
+  return omitWhere(bodyObj)
+}
+
+function resolveUniqueForcedWhereBody(
+  bodyObj: Record<string, unknown>,
+  built: BuiltShape,
+): Record<string, unknown> {
+  const where = stripUniqueWhereForcedInput(
+    bodyObj.where as Record<string, unknown>,
+    built.forcedWhere,
+  )
+
+  if (Object.keys(where).length === 0) return omitWhere(bodyObj)
+
+  return { ...bodyObj, where }
+}
+
+function resolveForcedOnlyKeysWhereBody(
+  bodyObj: Record<string, unknown>,
+  built: BuiltShape,
+): Record<string, unknown> {
+  const where = { ...(bodyObj.where as Record<string, unknown>) }
+
+  for (const key of built.forcedOnlyWhereKeys) {
+    delete where[key]
+  }
+
+  if (Object.keys(where).length === 0 && hasWhereForced(built.forcedWhere)) {
+    return omitWhere(bodyObj)
+  }
+
+  return { ...bodyObj, where }
+}
+
+function resolveWhereBody(
+  bodyObj: Record<string, unknown>,
+  built: BuiltShape,
+  isUniqueMethod: boolean,
+  modelName?: string,
+): unknown {
+  if (bodyObj.where === undefined || bodyObj.where === null) {
+    return omitWhere(bodyObj)
+  }
+
+  if (!('where' in built.zodSchema.shape)) {
+    return resolveForcedOnlyWhereBody(bodyObj, built, modelName)
+  }
+
+  const whereIsObject = isPlainObject(bodyObj.where)
+
+  if (isUniqueMethod && hasWhereForced(built.forcedWhere) && whereIsObject) {
+    return resolveUniqueForcedWhereBody(bodyObj, built)
+  }
+
+  if (built.forcedOnlyWhereKeys.size > 0 && whereIsObject) {
+    return resolveForcedOnlyKeysWhereBody(bodyObj, built)
+  }
+
+  return bodyObj
+}
+
+function resolveParseableBody(
+  built: BuiltShape,
+  body: unknown,
+  isUniqueMethod: boolean,
+  modelName?: string,
+): unknown {
+  if (!isPlainObject(body)) return body
+
+  const bodyObj = body as Record<string, unknown>
+
+  if ('select' in bodyObj && 'include' in bodyObj) {
+    throw new ShapeError('Request cannot define both "include" and "select"')
+  }
+
+  if (!('where' in bodyObj)) return body
+
+  return resolveWhereBody(bodyObj, built, isUniqueMethod, modelName)
+}
+
+function parseBuiltShape(
+  built: BuiltShape,
+  parseable: unknown,
+  modelName?: string,
+): Record<string, unknown> {
+  try {
+    return built.zodSchema.parse(parseable) as Record<string, unknown>
+  } catch (err) {
+    return wrapParseError(
+      err,
+      modelName ? `Invalid query on model "${modelName}"` : 'Invalid query',
+    )
+  }
+}
+
+function applyForcedCountWhereAt(
+  validated: Record<string, unknown>,
+  key: 'include' | 'select',
+  countWhere: Record<string, WhereForced>,
+): void {
+  if (Object.keys(countWhere).length === 0) return
+
+  const container = validated[key] as Record<string, unknown> | undefined
+  if (container) applyForcedCountWhere(container, countWhere)
+}
+
+function applyForcedParts(
+  validated: Record<string, unknown>,
+  built: BuiltShape,
+  isUniqueMethod: boolean,
+): void {
+  if (hasWhereForced(built.forcedWhere)) {
+    const where = validated.where as Record<string, unknown> | undefined
+    validated.where = isUniqueMethod
+      ? mergeUniqueWhereForced(where, built.forcedWhere)
+      : mergeWhereForced(where, built.forcedWhere)
+  }
+
+  if (Object.keys(built.forcedIncludeTree).length > 0) {
+    applyForcedTree(validated, 'include', built.forcedIncludeTree)
+  }
+
+  if (Object.keys(built.forcedSelectTree).length > 0) {
+    applyForcedTree(validated, 'select', built.forcedSelectTree)
+  }
+
+  applyForcedCountWhereAt(validated, 'include', built.forcedIncludeCountWhere)
+  applyForcedCountWhereAt(validated, 'select', built.forcedSelectCountWhere)
+}
+
 export function applyBuiltShape(
   built: BuiltShape,
   body: unknown,
   isUniqueMethod: boolean,
   modelName?: string,
 ): Record<string, unknown> {
-  let parseable = body
-  const hasWhereInSchema = 'where' in built.zodSchema.shape
+  const parseable = resolveParseableBody(
+    built,
+    body,
+    isUniqueMethod,
+    modelName,
+  )
+  const validated = parseBuiltShape(built, parseable, modelName)
 
-  if (isPlainObject(body)) {
-    const bodyObj = body as Record<string, unknown>
+  applyForcedParts(validated, built, isUniqueMethod)
 
-    if ('select' in bodyObj && 'include' in bodyObj) {
-      throw new ShapeError('Request cannot define both "include" and "select"')
-    }
-
-    if ('where' in bodyObj) {
-      if (bodyObj.where === undefined || bodyObj.where === null) {
-        const { where: _, ...rest } = bodyObj
-        parseable = rest
-      } else if (!hasWhereInSchema) {
-        const context = modelName ? ` on model "${modelName}"` : ''
-
-        if (!hasWhereForced(built.forcedWhere)) {
-          throw new ShapeError(
-            `Guard shape does not allow "where"${context}`,
-          )
-        }
-
-        if (!isPlainObject(bodyObj.where)) {
-          throw new ShapeError(
-            `Invalid "where"${context}: must be a plain object`,
-          )
-        }
-
-        const remaining = stripUniqueWhereForcedInput(
-          bodyObj.where as Record<string, unknown>,
-          built.forcedWhere,
-        )
-
-        if (Object.keys(remaining).length > 0) {
-          throw new ShapeError(
-            `Guard shape where${context} contains only forced conditions. Client where input is not accepted.`,
-          )
-        }
-
-        const { where: _, ...rest } = bodyObj
-        parseable = rest
-      } else if (
-        isUniqueMethod &&
-        hasWhereForced(built.forcedWhere) &&
-        isPlainObject(bodyObj.where)
-      ) {
-        const where = stripUniqueWhereForcedInput(
-          bodyObj.where as Record<string, unknown>,
-          built.forcedWhere,
-        )
-
-        if (Object.keys(where).length === 0) {
-          const { where: _, ...rest } = bodyObj
-          parseable = rest
-        } else {
-          parseable = { ...bodyObj, where }
-        }
-      } else if (
-        built.forcedOnlyWhereKeys.size > 0 &&
-        isPlainObject(bodyObj.where)
-      ) {
-        const where = { ...(bodyObj.where as Record<string, unknown>) }
-
-        for (const key of built.forcedOnlyWhereKeys) {
-          delete where[key]
-        }
-
-        if (
-          Object.keys(where).length === 0 &&
-          hasWhereForced(built.forcedWhere)
-        ) {
-          const { where: _, ...rest } = bodyObj
-          parseable = rest
-        } else {
-          parseable = { ...bodyObj, where }
-        }
-      }
-    }
-  }
-
-  let validated: Record<string, unknown>
-
-  try {
-    validated = built.zodSchema.parse(parseable) as Record<string, unknown>
-  } catch (err) {
-    wrapParseError(
-      err,
-      modelName ? `Invalid query on model "${modelName}"` : 'Invalid query',
-    )
-  }
-
-  if (hasWhereForced(built.forcedWhere)) {
-    validated!.where = isUniqueMethod
-      ? mergeUniqueWhereForced(
-          validated!.where as Record<string, unknown> | undefined,
-          built.forcedWhere,
-        )
-      : mergeWhereForced(
-          validated!.where as Record<string, unknown> | undefined,
-          built.forcedWhere,
-        )
-  }
-
-  if (Object.keys(built.forcedIncludeTree).length > 0) {
-    applyForcedTree(validated!, 'include', built.forcedIncludeTree)
-  }
-
-  if (Object.keys(built.forcedSelectTree).length > 0) {
-    applyForcedTree(validated!, 'select', built.forcedSelectTree)
-  }
-
-  if (Object.keys(built.forcedIncludeCountWhere).length > 0) {
-    const ic = validated!.include as Record<string, unknown> | undefined
-    if (ic) applyForcedCountWhere(ic, built.forcedIncludeCountWhere)
-  }
-
-  if (Object.keys(built.forcedSelectCountWhere).length > 0) {
-    const sc = validated!.select as Record<string, unknown> | undefined
-    if (sc) applyForcedCountWhere(sc, built.forcedSelectCountWhere)
-  }
-
-  return validated!
+  return validated
 }
 
 function buildCountForPlacement(
@@ -379,29 +443,70 @@ function collectSubtree(
   return nested
 }
 
+function expandForcedRelTrue(
+  relName: string,
+  forced: ForcedTree,
+): unknown {
+  const expanded = collectSubtree(forced)
+
+  if (forced.include) {
+    applyForcedTree(expanded, 'include', forced.include)
+  }
+  if (forced.select) {
+    applyForcedTree(expanded, 'select', forced.select)
+  }
+
+  if (expanded.include && expanded.select) {
+    throw new ShapeError(
+      `Forced tree for relation "${relName}" produces both "include" and "select". Prisma does not allow both at the same level.`,
+    )
+  }
+
+  return Object.keys(expanded).length > 0 ? expanded : true
+}
+
+function mergeForcedContainer(
+  relObj: Record<string, unknown>,
+  key: 'include' | 'select',
+  tree: Record<string, ForcedTree>,
+): void {
+  if (!relObj[key]) {
+    relObj[key] = buildForcedOnlyContainer(tree)
+  }
+  applyForcedTree(relObj, key, tree)
+}
+
+function mergeForcedRelCountWhere(
+  relObj: Record<string, unknown>,
+  forced: ForcedTree,
+): void {
+  const countWhere = forced._countWhere
+  if (!countWhere || Object.keys(countWhere).length === 0) return
+
+  const placement = forced._countWherePlacement ?? 'include'
+  const existing = relObj[placement]
+  let placementObj: Record<string, unknown>
+
+  if (!isPlainObject(existing)) {
+    placementObj = {}
+    relObj[placement] = placementObj
+  } else {
+    placementObj = existing as Record<string, unknown>
+  }
+
+  if (!('_count' in placementObj)) {
+    Object.assign(placementObj, buildCountForPlacement(countWhere))
+  } else {
+    applyForcedCountWhere(placementObj, countWhere)
+  }
+}
+
 function applyForcedToRelValue(
   relName: string,
   relVal: unknown,
   forced: ForcedTree,
 ): unknown {
-  if (relVal === true) {
-    const expanded = collectSubtree(forced)
-
-    if (forced.include) {
-      applyForcedTree(expanded, 'include', forced.include)
-    }
-    if (forced.select) {
-      applyForcedTree(expanded, 'select', forced.select)
-    }
-
-    if (expanded.include && expanded.select) {
-      throw new ShapeError(
-        `Forced tree for relation "${relName}" produces both "include" and "select". Prisma does not allow both at the same level.`,
-      )
-    }
-
-    return Object.keys(expanded).length > 0 ? expanded : true
-  }
+  if (relVal === true) return expandForcedRelTrue(relName, forced)
 
   if (!isPlainObject(relVal)) return relVal
 
@@ -414,38 +519,10 @@ function applyForcedToRelValue(
     )
   }
 
-  if (forced.include) {
-    if (!relObj.include) {
-      relObj.include = buildForcedOnlyContainer(forced.include)
-    }
-    applyForcedTree(relObj, 'include', forced.include)
-  }
+  if (forced.include) mergeForcedContainer(relObj, 'include', forced.include)
+  if (forced.select) mergeForcedContainer(relObj, 'select', forced.select)
 
-  if (forced.select) {
-    if (!relObj.select) {
-      relObj.select = buildForcedOnlyContainer(forced.select)
-    }
-    applyForcedTree(relObj, 'select', forced.select)
-  }
-
-  if (forced._countWhere && Object.keys(forced._countWhere).length > 0) {
-    const placement = forced._countWherePlacement ?? 'include'
-    const existing = relObj[placement]
-    let placementObj: Record<string, unknown>
-
-    if (!isPlainObject(existing)) {
-      placementObj = {}
-      relObj[placement] = placementObj
-    } else {
-      placementObj = existing as Record<string, unknown>
-    }
-
-    if (!('_count' in placementObj)) {
-      Object.assign(placementObj, buildCountForPlacement(forced._countWhere))
-    } else {
-      applyForcedCountWhere(placementObj, forced._countWhere)
-    }
-  }
+  mergeForcedRelCountWhere(relObj, forced)
 
   if (relObj.include && relObj.select) {
     throw new ShapeError(
@@ -472,7 +549,7 @@ export function applyForcedTree(
   }
 }
 
-export function buildForcedOnlyContainer(
+function buildForcedOnlyContainer(
   tree: Record<string, ForcedTree>,
 ): Record<string, unknown> {
   const result: Record<string, unknown> = {}
@@ -523,22 +600,26 @@ export function applyForcedCountWhere(
   }
 }
 
-export function collectWhereFieldKeys(
+function collectAndFieldKeys(value: unknown, keys: Set<string>): void {
+  const items = Array.isArray(value) ? value : [value]
+
+  for (const item of items) {
+    if (!isPlainObject(item)) continue
+
+    for (const k of collectWhereFieldKeys(item)) {
+      keys.add(k)
+    }
+  }
+}
+
+function collectWhereFieldKeys(
   where: Record<string, unknown>,
 ): Set<string> {
   const keys = new Set<string>()
 
   for (const [key, value] of Object.entries(where)) {
     if (key === 'AND') {
-      const items = Array.isArray(value) ? value : [value]
-
-      for (const item of items) {
-        if (isPlainObject(item)) {
-          for (const k of collectWhereFieldKeys(item)) {
-            keys.add(k)
-          }
-        }
-      }
+      collectAndFieldKeys(value, keys)
     } else if (key !== 'OR' && key !== 'NOT') {
       keys.add(key)
     }
@@ -584,59 +665,89 @@ export function validateResolvedUniqueWhere(
   }
 }
 
+function assertUniqueFieldMeta(
+  model: string,
+  field: string,
+  typeMap: Record<string, Record<string, { isRelation: boolean }>>,
+): void {
+  const fieldMeta = typeMap[model]?.[field]
+
+  if (!fieldMeta) {
+    throw new ShapeError(`Unknown unique where field "${model}.${field}"`)
+  }
+
+  if (fieldMeta.isRelation) {
+    throw new ShapeError(
+      `Relation field "${model}.${field}" cannot be used in unique where`,
+    )
+  }
+}
+
 function assertDirectUniqueShapeValue(
   model: string | undefined,
   field: string,
   value: unknown,
   typeMap?: Record<string, Record<string, { isRelation: boolean }>>,
 ): void {
-  if (typeMap && model) {
-    const fieldMeta = typeMap[model]?.[field]
-
-    if (!fieldMeta) {
-      throw new ShapeError(`Unknown unique where field "${model}.${field}"`)
-    }
-
-    if (fieldMeta.isRelation) {
-      throw new ShapeError(
-        `Relation field "${model}.${field}" cannot be used in unique where`,
-      )
-    }
-  }
+  if (typeMap && model) assertUniqueFieldMeta(model, field, typeMap)
 
   const actual = isForcedValue(value) ? value.value : value
+  const label = `${model ?? 'unknown'}.${field}`
 
   if (isPlainObject(actual)) {
     const keys = Object.keys(actual)
 
     throw new ShapeError(
-      `Invalid unique where shape for "${model ?? 'unknown'}.${field}". Prisma WhereUniqueInput does not accept filter operator objects${keys.length ? `: ${keys.join(', ')}` : ''}. Use { ${field}: true } in guard shape and { ${field}: value } in request args.`,
+      `Invalid unique where shape for "${label}". Prisma WhereUniqueInput does not accept filter operator objects${keys.length ? `: ${keys.join(', ')}` : ''}. Use { ${field}: true } in guard shape and { ${field}: value } in request args.`,
     )
   }
 
   if (actual === null || actual === undefined) {
     throw new ShapeError(
-      `Invalid unique where shape for "${model ?? 'unknown'}.${field}". Unique fields must use true or a forced non-null value.`,
+      `Invalid unique where shape for "${label}". Unique fields must use true or a forced non-null value.`,
     )
   }
 }
 
-function shapeCoversConstraint(
+function assertCompoundSelectorKeys(
+  selectorValue: Record<string, unknown>,
+  constraint: UniqueConstraintLike,
+  model: string,
+): void {
+  const allowed = new Set(constraint.fields)
+
+  for (const key of Object.keys(selectorValue)) {
+    if (!allowed.has(key)) {
+      throw new ShapeError(
+        `Unknown field "${key}" in compound unique selector "${model}.${constraint.selector}". Allowed fields: ${constraint.fields.join(', ')}`,
+      )
+    }
+  }
+}
+
+function assertCompoundSelectorFields(
+  selectorValue: Record<string, unknown>,
+  constraint: UniqueConstraintLike,
+  model: string,
+  typeMap?: Record<string, Record<string, { isRelation: boolean }>>,
+): void {
+  for (const field of constraint.fields) {
+    if (!(field in selectorValue)) {
+      throw new ShapeError(
+        `Missing field "${field}" in compound unique selector "${model}.${constraint.selector}"`,
+      )
+    }
+
+    assertDirectUniqueShapeValue(model, field, selectorValue[field], typeMap)
+  }
+}
+
+function compoundShapeCoversConstraint(
   where: Record<string, unknown>,
   constraint: UniqueConstraintLike,
   model: string,
   typeMap?: Record<string, Record<string, { isRelation: boolean }>>,
 ): boolean {
-  if (constraint.fields.length === 1) {
-    const field = constraint.fields[0]
-
-    if (!(field in where)) return false
-
-    assertDirectUniqueShapeValue(model, field, where[field], typeMap)
-
-    return true
-  }
-
   if (!(constraint.selector in where)) return false
 
   const rawSelectorValue = where[constraint.selector]
@@ -650,25 +761,27 @@ function shapeCoversConstraint(
     )
   }
 
-  const allowed = new Set(constraint.fields)
+  assertCompoundSelectorKeys(selectorValue, constraint, model)
+  assertCompoundSelectorFields(selectorValue, constraint, model, typeMap)
 
-  for (const key of Object.keys(selectorValue)) {
-    if (!allowed.has(key)) {
-      throw new ShapeError(
-        `Unknown field "${key}" in compound unique selector "${model}.${constraint.selector}". Allowed fields: ${constraint.fields.join(', ')}`,
-      )
-    }
+  return true
+}
+
+function shapeCoversConstraint(
+  where: Record<string, unknown>,
+  constraint: UniqueConstraintLike,
+  model: string,
+  typeMap?: Record<string, Record<string, { isRelation: boolean }>>,
+): boolean {
+  if (constraint.fields.length !== 1) {
+    return compoundShapeCoversConstraint(where, constraint, model, typeMap)
   }
 
-  for (const field of constraint.fields) {
-    if (!(field in selectorValue)) {
-      throw new ShapeError(
-        `Missing field "${field}" in compound unique selector "${model}.${constraint.selector}"`,
-      )
-    }
+  const field = constraint.fields[0]
 
-    assertDirectUniqueShapeValue(model, field, selectorValue[field], typeMap)
-  }
+  if (!(field in where)) return false
+
+  assertDirectUniqueShapeValue(model, field, where[field], typeMap)
 
   return true
 }
@@ -694,6 +807,54 @@ export function validateUniqueEquality(
   }
 }
 
+function stripForcedNestedValue(
+  key: string,
+  currentValue: Record<string, unknown>,
+  forcedValue: Record<string, unknown>,
+): Record<string, unknown> {
+  const nested = { ...currentValue }
+
+  for (const [nestedKey, nestedForcedValue] of Object.entries(forcedValue)) {
+    if (nestedKey in nested && !deepEqual(nested[nestedKey], nestedForcedValue)) {
+      throw new ShapeError(
+        `Client unique where value for "${key}.${nestedKey}" conflicts with forced value`,
+      )
+    }
+
+    delete nested[nestedKey]
+  }
+
+  return nested
+}
+
+function stripForcedUniqueKey(
+  result: Record<string, unknown>,
+  key: string,
+  forcedValue: unknown,
+): void {
+  const currentValue = result[key]
+
+  if (isPlainObject(currentValue) && isPlainObject(forcedValue)) {
+    const nested = stripForcedNestedValue(key, currentValue, forcedValue)
+
+    if (Object.keys(nested).length === 0) {
+      delete result[key]
+    } else {
+      result[key] = nested
+    }
+
+    return
+  }
+
+  if (!deepEqual(currentValue, forcedValue)) {
+    throw new ShapeError(
+      `Client unique where value for "${key}" conflicts with forced value`,
+    )
+  }
+
+  delete result[key]
+}
+
 export function stripUniqueWhereForcedInput(
   where: Record<string, unknown>,
   forced: WhereForced,
@@ -703,37 +864,7 @@ export function stripUniqueWhereForcedInput(
   for (const [key, forcedValue] of Object.entries(forced.conditions)) {
     if (!(key in result)) continue
 
-    const currentValue = result[key]
-
-    if (isPlainObject(currentValue) && isPlainObject(forcedValue)) {
-      const nested = { ...currentValue }
-
-      for (const [nestedKey, nestedForcedValue] of Object.entries(forcedValue)) {
-        if (nestedKey in nested && !deepEqual(nested[nestedKey], nestedForcedValue)) {
-          throw new ShapeError(
-            `Client unique where value for "${key}.${nestedKey}" conflicts with forced value`,
-          )
-        }
-
-        delete nested[nestedKey]
-      }
-
-      if (Object.keys(nested).length === 0) {
-        delete result[key]
-      } else {
-        result[key] = nested
-      }
-
-      continue
-    }
-
-    if (!deepEqual(currentValue, forcedValue)) {
-      throw new ShapeError(
-        `Client unique where value for "${key}" conflicts with forced value`,
-      )
-    }
-
-    delete result[key]
+    stripForcedUniqueKey(result, key, forcedValue)
   }
 
   return result

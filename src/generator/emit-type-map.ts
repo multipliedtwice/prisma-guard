@@ -7,7 +7,34 @@ function serializeMeta(entries: Array<[string, unknown]>): string {
     .join(', ')
 }
 
-export function emitTypeMap(dmmf: DMMF.Document): string {
+function emitFieldEntry(field: DMMF.Field, enumNames: Set<string>): string {
+  const isRelation = field.kind === 'object' || field.relationName != null
+
+  const metaPairs: Array<[string, unknown]> = [
+    ['type', field.type],
+    ['isList', field.isList],
+    ['isRequired', field.isRequired],
+    ['isId', field.isId],
+    ['isRelation', isRelation],
+    ['hasDefault', field.hasDefaultValue],
+    ['isUpdatedAt', field.isUpdatedAt],
+  ]
+  if (enumNames.has(field.type)) metaPairs.push(['isEnum', true])
+  if (field.kind === 'unsupported') metaPairs.push(['isUnsupported', true])
+  if (field.isUnique) metaPairs.push(['isUnique', true])
+
+  if (
+    isRelation &&
+    Array.isArray(field.relationFromFields) &&
+    field.relationFromFields.length > 0
+  ) {
+    metaPairs.push(['relationFromFields', [...field.relationFromFields]])
+  }
+
+  return `    ${JSON.stringify(field.name)}: { ${serializeMeta(metaPairs)} },`
+}
+
+export function emitTypeMap(dmmf: Pick<DMMF.Document, 'datamodel'>): string {
   const enumNames = new Set(dmmf.datamodel.enums.map((e) => e.name))
 
   for (const e of dmmf.datamodel.enums) {
@@ -19,38 +46,7 @@ export function emitTypeMap(dmmf: DMMF.Document): string {
   const modelEntries = dmmf.datamodel.models
     .map((model) => {
       const fieldEntries = model.fields
-        .map((field) => {
-          const isRelation =
-            field.kind === 'object' || field.relationName != null
-          const isEnum = enumNames.has(field.type)
-          const isUnsupported = field.kind === 'unsupported'
-
-          const metaPairs: Array<[string, unknown]> = [
-            ['type', field.type],
-            ['isList', field.isList],
-            ['isRequired', field.isRequired],
-            ['isId', field.isId],
-            ['isRelation', isRelation],
-            ['hasDefault', field.hasDefaultValue],
-            ['isUpdatedAt', field.isUpdatedAt],
-          ]
-          if (isEnum) metaPairs.push(['isEnum', true])
-          if (isUnsupported) metaPairs.push(['isUnsupported', true])
-          if (field.isUnique) metaPairs.push(['isUnique', true])
-
-          if (
-            isRelation &&
-            Array.isArray(field.relationFromFields) &&
-            field.relationFromFields.length > 0
-          ) {
-            metaPairs.push([
-              'relationFromFields',
-              [...field.relationFromFields],
-            ])
-          }
-
-          return `    ${JSON.stringify(field.name)}: { ${serializeMeta(metaPairs)} },`
-        })
+        .map((field) => emitFieldEntry(field, enumNames))
         .join('\n')
       return `  ${JSON.stringify(model.name)}: {\n${fieldEntries}\n  },`
     })

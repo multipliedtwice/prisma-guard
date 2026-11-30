@@ -52,6 +52,51 @@ function parseGeneratorConfig(raw: Record<string, unknown>): ResolvedConfig {
   throw new Error(`prisma-guard: Invalid generator config: ${issues}`)
 }
 
+function buildIndexSource(dmmf: DMMF.Document, cfg: ResolvedConfig): string {
+  const parts: string[] = []
+
+  parts.push(
+    emitGuardConfig({
+      onMissingScopeContext: cfg.onMissingScopeContext,
+      findUniqueMode: cfg.findUniqueMode,
+      onScopeRelationWrite: cfg.onScopeRelationWrite,
+      strictDecimal: cfg.strictDecimal,
+      enforceProjection: cfg.enforceProjection,
+    }),
+  )
+
+  const { source: scopeSource } = emitScopeMap(dmmf, cfg.onAmbiguousScope)
+  parts.push(scopeSource)
+
+  const typeMapSource = emitTypeMap(dmmf)
+  parts.push(typeMapSource)
+
+  const { source: zodChainsSource, defaults } = emitZodChains(dmmf, cfg.onInvalidZod)
+  parts.push(zodChainsSource)
+  parts.push(emitZodDefaults(defaults))
+
+  return parts.join('\n')
+}
+
+function syncShapesFile(
+  output: string,
+  dmmf: DMMF.Document,
+  cfg: ResolvedConfig,
+  importStyle: ReturnType<typeof resolveImportStyle>,
+): void {
+  const shapesPath = `${output}/shapes.ts`
+
+  if (cfg.typedGuardShapes) {
+    writeFileSync(
+      shapesPath,
+      emitTypedShapes(dmmf, cfg.typedGuardRelationDepth, importStyle, cfg.runtimeImportPath),
+      'utf-8',
+    )
+  } else if (existsSync(shapesPath)) {
+    rmSync(shapesPath, { force: true })
+  }
+}
+
 generatorHandler({
   onManifest() {
     return {
@@ -70,45 +115,15 @@ generatorHandler({
     const importStyle = resolveImportStyle(output, cfg.importStyle)
 
     const dmmf: DMMF.Document = options.dmmf
-    const parts: string[] = []
-
-    parts.push(
-      emitGuardConfig({
-        onMissingScopeContext: cfg.onMissingScopeContext,
-        findUniqueMode: cfg.findUniqueMode,
-        onScopeRelationWrite: cfg.onScopeRelationWrite,
-        strictDecimal: cfg.strictDecimal,
-        enforceProjection: cfg.enforceProjection,
-      }),
-    )
-
-    const { source: scopeSource } = emitScopeMap(dmmf, cfg.onAmbiguousScope)
-    parts.push(scopeSource)
-
-    const typeMapSource = emitTypeMap(dmmf)
-    parts.push(typeMapSource)
-
-    const { source: zodChainsSource, defaults } = emitZodChains(dmmf, cfg.onInvalidZod)
-    parts.push(zodChainsSource)
-    parts.push(emitZodDefaults(defaults))
+    const indexSource = buildIndexSource(dmmf, cfg)
 
     mkdirSync(output, { recursive: true })
 
-    writeFileSync(`${output}/index.ts`, parts.join('\n'), 'utf-8')
+    writeFileSync(`${output}/index.ts`, indexSource, 'utf-8')
 
     const clientSource = emitClient(importStyle, cfg.runtimeImportPath)
     writeFileSync(`${output}/client.ts`, clientSource, 'utf-8')
 
-    const shapesPath = `${output}/shapes.ts`
-
-    if (cfg.typedGuardShapes) {
-      writeFileSync(
-        shapesPath,
-        emitTypedShapes(dmmf, cfg.typedGuardRelationDepth, importStyle, cfg.runtimeImportPath),
-        'utf-8',
-      )
-    } else if (existsSync(shapesPath)) {
-      rmSync(shapesPath, { force: true })
-    }
+    syncShapesFile(output, dmmf, cfg, importStyle)
   },
 })

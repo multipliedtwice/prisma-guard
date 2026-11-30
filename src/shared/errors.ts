@@ -27,106 +27,120 @@ export class CallerError extends Error {
   }
 }
 
+type IssueFields = Record<string, unknown>
+type IssueFormatter = (
+  path: string,
+  raw: IssueFields,
+  issue: ZodIssue,
+) => string | undefined
+
+function readUnionBranches(raw: IssueFields): ZodIssue[][] | null {
+  const errors = raw.errors as ZodIssue[][] | undefined
+  const unionErrors = raw.unionErrors as ZodError[] | undefined
+  if (Array.isArray(errors) && errors.length > 0) return errors
+  if (Array.isArray(unionErrors) && unionErrors.length > 0) {
+    return unionErrors.map((ue) => ue.issues)
+  }
+  return null
+}
+
+const formatUnion: IssueFormatter = (path, raw) => {
+  const branchIssues = readUnionBranches(raw)
+  if (!branchIssues) return `${path}No matching variant`
+  const branches = branchIssues
+    .map((issues, i) => {
+      const nested = issues.map(formatIssue).join(', ')
+      return `branch ${i + 1}: [${nested}]`
+    })
+    .join(' | ')
+  return `${path}No matching variant (${branches})`
+}
+
+const formatUnrecognizedKeys: IssueFormatter = (path, raw) => {
+  const keys = raw.keys as string[] | undefined
+  if (keys && keys.length > 0) {
+    return `${path}Unrecognized key(s): ${keys.join(', ')}`
+  }
+  return undefined
+}
+
+const formatInvalidType: IssueFormatter = (path, raw) => {
+  const { expected, received } = raw
+  if (expected && received) {
+    return `${path}Expected ${expected}, received ${received}`
+  }
+  if (expected) return `${path}Expected ${expected}`
+  return undefined
+}
+
+const formatInvalidEnum: IssueFormatter = (path, raw) => {
+  const options = raw.options as string[] | undefined
+  if (options) {
+    return `${path}Invalid value. Expected one of: ${options.join(', ')}`
+  }
+  return undefined
+}
+
+const formatInvalidFormat: IssueFormatter = (path, raw) => {
+  if (raw.format) return `${path}Invalid ${raw.format} format`
+  return undefined
+}
+
+const formatInvalidValue: IssueFormatter = (path, raw) => {
+  const values = raw.values as string[] | undefined
+  if (values) {
+    return `${path}Invalid value. Expected one of: ${values.join(', ')}`
+  }
+  return undefined
+}
+
+function boundFormatter(
+  field: 'minimum' | 'maximum',
+  messages: Record<string, (bound: unknown) => string>,
+): IssueFormatter {
+  return (path, raw, issue) => {
+    const bound = raw[field]
+    const origin = raw.origin ?? raw.type
+    const message =
+      typeof origin === 'string' && Object.hasOwn(messages, origin)
+        ? messages[origin]
+        : undefined
+    if (message && bound !== undefined) return `${path}${message(bound)}`
+    return `${path}${issue.message}`
+  }
+}
+
+const formatTooSmall = boundFormatter('minimum', {
+  string: (n) => `String must contain at least ${n} character(s)`,
+  array: (n) => `Array must contain at least ${n} element(s)`,
+  number: (n) => `Number must be >= ${n}`,
+})
+
+const formatTooBig = boundFormatter('maximum', {
+  string: (n) => `String must contain at most ${n} character(s)`,
+  array: (n) => `Array must contain at most ${n} element(s)`,
+  number: (n) => `Number must be <= ${n}`,
+})
+
+const ISSUE_FORMATTERS: Record<string, IssueFormatter> = {
+  invalid_union: formatUnion,
+  unrecognized_keys: formatUnrecognizedKeys,
+  invalid_type: formatInvalidType,
+  invalid_enum_value: formatInvalidEnum,
+  too_small: formatTooSmall,
+  too_big: formatTooBig,
+  invalid_format: formatInvalidFormat,
+  invalid_value: formatInvalidValue,
+}
+
 function formatIssue(issue: ZodIssue): string {
   const path = issue.path.length > 0 ? `${issue.path.join('.')}: ` : ''
-  const code = issue.code as string
-
-  if (code === 'invalid_union') {
-    const raw = issue as unknown as {
-      errors?: ZodIssue[][]
-      unionErrors?: ZodError[]
-    }
-
-    let branchIssues: ZodIssue[][] | null = null
-
-    if (Array.isArray(raw.errors) && raw.errors.length > 0) {
-      branchIssues = raw.errors
-    } else if (Array.isArray(raw.unionErrors) && raw.unionErrors.length > 0) {
-      branchIssues = raw.unionErrors.map((ue) => ue.issues)
-    }
-
-    if (branchIssues) {
-      const branches = branchIssues
-        .map((issues, i) => {
-          const nested = issues.map(formatIssue).join(', ')
-          return `branch ${i + 1}: [${nested}]`
-        })
-        .join(' | ')
-      return `${path}No matching variant (${branches})`
-    }
-    return `${path}No matching variant`
-  }
-
-  if (issue.code === 'unrecognized_keys') {
-    const keys = (issue as any).keys as string[] | undefined
-    if (keys && keys.length > 0) {
-      return `${path}Unrecognized key(s): ${keys.join(', ')}`
-    }
-  }
-
-  if (issue.code === 'invalid_type') {
-    const expected = (issue as any).expected
-    const received = (issue as any).received
-    if (expected && received) {
-      return `${path}Expected ${expected}, received ${received}`
-    }
-    if (expected) {
-      return `${path}Expected ${expected}`
-    }
-  }
-
-  if (code === 'invalid_enum_value') {
-    const options = (issue as any).options
-    if (options) {
-      return `${path}Invalid value. Expected one of: ${options.join(', ')}`
-    }
-  }
-
-  if (code === 'too_small') {
-    const minimum = (issue as any).minimum
-    const origin = (issue as any).origin ?? (issue as any).type
-    if (origin === 'string' && minimum !== undefined) {
-      return `${path}String must contain at least ${minimum} character(s)`
-    }
-    if (origin === 'array' && minimum !== undefined) {
-      return `${path}Array must contain at least ${minimum} element(s)`
-    }
-    if (origin === 'number' && minimum !== undefined) {
-      return `${path}Number must be >= ${minimum}`
-    }
-    return `${path}${issue.message}`
-  }
-
-  if (code === 'too_big') {
-    const maximum = (issue as any).maximum
-    const origin = (issue as any).origin ?? (issue as any).type
-    if (origin === 'string' && maximum !== undefined) {
-      return `${path}String must contain at most ${maximum} character(s)`
-    }
-    if (origin === 'array' && maximum !== undefined) {
-      return `${path}Array must contain at most ${maximum} element(s)`
-    }
-    if (origin === 'number' && maximum !== undefined) {
-      return `${path}Number must be <= ${maximum}`
-    }
-    return `${path}${issue.message}`
-  }
-
-  if (code === 'invalid_format') {
-    const format = (issue as any).format
-    if (format) {
-      return `${path}Invalid ${format} format`
-    }
-  }
-
-  if (code === 'invalid_value') {
-    const values = (issue as any).values
-    if (values) {
-      return `${path}Invalid value. Expected one of: ${values.join(', ')}`
-    }
-  }
-
-  return `${path}${issue.message}`
+  const code: string = issue.code
+  const formatter = Object.hasOwn(ISSUE_FORMATTERS, code)
+    ? ISSUE_FORMATTERS[code]
+    : undefined
+  const formatted = formatter?.(path, { ...issue }, issue)
+  return formatted ?? `${path}${issue.message}`
 }
 
 export function formatZodError(err: ZodError): string {

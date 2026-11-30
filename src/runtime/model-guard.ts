@@ -94,6 +94,61 @@ interface BuiltProjection {
 
 type ClientArgsPredicate = (value: unknown, depth: number) => boolean;
 
+function countSelectHasClientWhere(value: unknown, depth: number): boolean {
+  if (value === true || !isPlainObject(value)) return false;
+
+  const selectObj = (value as Record<string, unknown>).select;
+  if (!isPlainObject(selectObj)) return false;
+
+  return Object.values(selectObj).some((entryVal) => {
+    if (!isPlainObject(entryVal)) return false;
+    const w = (entryVal as Record<string, unknown>).where;
+    return !!w && isPlainObject(w) && hasClientControlledValues(w, depth + 1);
+  });
+}
+
+function nestedHasPagingArgs(
+  nested: NestedIncludeArgs | NestedSelectArgs,
+): boolean {
+  return !!(nested.orderBy || nested.cursor || nested.take || nested.skip);
+}
+
+function nestedHasClientWhere(
+  nested: NestedIncludeArgs | NestedSelectArgs,
+  depth: number,
+): boolean {
+  return (
+    !!nested.where &&
+    isPlainObject(nested.where) &&
+    hasClientControlledValues(nested.where as Record<string, unknown>, depth + 1)
+  );
+}
+
+function nestedHasClientArgs(
+  nested: NestedIncludeArgs | NestedSelectArgs,
+  predicate: ClientArgsPredicate,
+  depth: number,
+): boolean {
+  if (nestedHasPagingArgs(nested)) return true;
+
+  if (nestedHasClientWhere(nested, depth)) return true;
+
+  return (
+    (!!nested.include &&
+      walkForClientContent(
+        nested.include as Record<string, unknown>,
+        predicate,
+        depth + 1,
+      )) ||
+    (!!nested.select &&
+      walkForClientContent(
+        nested.select as Record<string, unknown>,
+        predicate,
+        depth + 1,
+      ))
+  );
+}
+
 function walkForClientContent(
   obj: Record<string, unknown>,
   predicate: ClientArgsPredicate,
@@ -105,64 +160,17 @@ function walkForClientContent(
     if (predicate(value, depth)) return true;
 
     if (key === "_count") {
-      if (
-        value !== true &&
-        isPlainObject(value) &&
-        isPlainObject((value as Record<string, unknown>).select)
-      ) {
-        const selectObj = (value as Record<string, unknown>).select as Record<
-          string,
-          unknown
-        >;
-
-        for (const entryVal of Object.values(selectObj)) {
-          if (
-            isPlainObject(entryVal) &&
-            (entryVal as Record<string, unknown>).where
-          ) {
-            const w = (entryVal as Record<string, unknown>).where;
-            if (isPlainObject(w) && hasClientControlledValues(w, depth + 1))
-              return true;
-          }
-        }
-      }
-
+      if (countSelectHasClientWhere(value, depth)) return true;
       continue;
     }
 
     if (value === true) continue;
 
-    const nested = value as NestedIncludeArgs | NestedSelectArgs;
-
-    if (nested.orderBy || nested.cursor || nested.take || nested.skip)
-      return true;
-
     if (
-      nested.where &&
-      isPlainObject(nested.where) &&
-      hasClientControlledValues(
-        nested.where as Record<string, unknown>,
-        depth + 1,
-      )
-    ) {
-      return true;
-    }
-
-    if (
-      nested.include &&
-      walkForClientContent(
-        nested.include as Record<string, unknown>,
+      nestedHasClientArgs(
+        value as NestedIncludeArgs | NestedSelectArgs,
         predicate,
-        depth + 1,
-      )
-    )
-      return true;
-    if (
-      nested.select &&
-      walkForClientContent(
-        nested.select as Record<string, unknown>,
-        predicate,
-        depth + 1,
+        depth,
       )
     )
       return true;
@@ -214,6 +222,193 @@ function hasNestedClientControlledArgs(shape: GuardShape): boolean {
   }
 
   return false;
+}
+
+function assertProjectionBody(
+  parsed: Record<string, unknown>,
+  method: string,
+  hasBodyProjection: boolean,
+  hasShapeProjection: boolean,
+): void {
+  if (hasBodyProjection && !hasShapeProjection) {
+    throw new ShapeError(
+      `Guard shape does not define "select" or "include" for ${method} return projection`,
+    );
+  }
+
+  if ("select" in parsed && "include" in parsed) {
+    throw new ShapeError(
+      'Request body cannot define both "select" and "include"',
+    );
+  }
+}
+
+function buildProjectionBody(
+  shape: GuardShape,
+  parsed: Record<string, unknown>,
+  hasBodyProjection: boolean,
+): Record<string, unknown> {
+  if (!hasBodyProjection) return buildDefaultProjectionBody(shape);
+
+  const projectionBody: Record<string, unknown> = {};
+  if ("select" in parsed) projectionBody.select = parsed.select;
+  if ("include" in parsed) projectionBody.include = parsed.include;
+  return projectionBody;
+}
+
+function applyProjectionForced(
+  validated: Record<string, unknown>,
+  projection: BuiltProjection,
+): void {
+  if (Object.keys(projection.forcedIncludeTree).length > 0) {
+    applyForcedTree(validated, "include", projection.forcedIncludeTree);
+  }
+
+  if (Object.keys(projection.forcedSelectTree).length > 0) {
+    applyForcedTree(validated, "select", projection.forcedSelectTree);
+  }
+
+  if (Object.keys(projection.forcedIncludeCountWhere).length > 0) {
+    const ic = validated.include as Record<string, unknown> | undefined;
+    if (ic) applyForcedCountWhere(ic, projection.forcedIncludeCountWhere);
+  }
+
+  if (Object.keys(projection.forcedSelectCountWhere).length > 0) {
+    const sc = validated.select as Record<string, unknown> | undefined;
+    if (sc) applyForcedCountWhere(sc, projection.forcedSelectCountWhere);
+  }
+}
+
+function assertNoNestedClientArgs(shape: GuardShape, method: string): void {
+  if (!hasNestedClientControlledArgs(shape)) return;
+
+  throw new ShapeError(
+    `Guard shape defines nested client-controlled projection args (orderBy/take/cursor/skip/where) ` +
+      `but the client did not provide select/include in the ${method} body. ` +
+      `With enforceProjection enabled, either always provide projection in the body ` +
+      `or remove client-controlled nested args from the shape.`,
+  );
+}
+
+function parseClientWhere(
+  built: WhereBuiltResult,
+  bodyWhere: unknown,
+  modelName: string,
+): Record<string, unknown> | undefined {
+  let sanitizedWhere = bodyWhere;
+
+  if (built.forcedOnlyKeys.size > 0 && isPlainObject(bodyWhere)) {
+    const w = { ...(bodyWhere as Record<string, unknown>) };
+
+    for (const key of built.forcedOnlyKeys) {
+      delete w[key];
+    }
+
+    sanitizedWhere = w;
+  }
+
+  try {
+    return built.schema!.parse(sanitizedWhere) as
+      | Record<string, unknown>
+      | undefined;
+  } catch (err) {
+    wrapParseError(err, `Invalid "where" clause on model "${modelName}"`);
+  }
+}
+
+function assertNoClientWhere(
+  bodyWhere: unknown,
+  forcedOnlyKeys: Set<string>,
+): void {
+  if (bodyWhere === undefined) return;
+
+  const hasClientKeys =
+    bodyWhere === null ||
+    !isPlainObject(bodyWhere) ||
+    Object.keys(bodyWhere).length > 0;
+  if (!hasClientKeys) return;
+
+  const hasOnlyForcedKeys =
+    isPlainObject(bodyWhere) &&
+    forcedOnlyKeys.size > 0 &&
+    Object.keys(bodyWhere).every((k) => forcedOnlyKeys.has(k));
+
+  if (!hasOnlyForcedKeys) {
+    throw new ShapeError(
+      "Guard shape where contains only forced conditions. Client where input is not accepted.",
+    );
+  }
+}
+
+function sanitizeUniqueWhereInput(
+  bodyWhere: Record<string, unknown>,
+  built: UniqueWhereBuiltResult,
+): Record<string, unknown> {
+  const bodyWhereObj = { ...bodyWhere };
+
+  return hasWhereForced(built.forced)
+    ? stripUniqueWhereForcedInput(bodyWhereObj, built.forced)
+    : bodyWhereObj;
+}
+
+function parseUniqueClientWhere(
+  built: UniqueWhereBuiltResult,
+  sanitized: Record<string, unknown>,
+  shapeWhere: Record<string, unknown>,
+  modelName: string,
+): Record<string, unknown> {
+  try {
+    return built.schema!.parse(sanitized) as Record<string, unknown>;
+  } catch (err) {
+    const allowedFields = Object.keys(shapeWhere).join(", ");
+
+    wrapParseError(
+      err,
+      `Invalid unique "where" on model "${modelName}". Allowed fields: ${allowedFields}`,
+    );
+  }
+}
+
+function buildCreateArgs(
+  method: string,
+  body: Record<string, unknown>,
+  dataSchema: BuiltDataSchema,
+  modelName: string,
+): Record<string, unknown> {
+  if (method === "create") {
+    const data = validateAndMergeData(body.data, dataSchema, method, modelName);
+
+    return { data };
+  }
+
+  if (!Array.isArray(body.data)) {
+    throw new ShapeError(`${method} expects data to be an array`);
+  }
+
+  if (body.data.length === 0) {
+    throw new ShapeError(`${method} received empty data array`);
+  }
+
+  const data = body.data.map((item: unknown) =>
+    validateAndMergeData(item, dataSchema, method, modelName),
+  );
+
+  return { data };
+}
+
+function applySkipDuplicates(
+  args: Record<string, unknown>,
+  body: Record<string, unknown>,
+  method: string,
+  isBatch: boolean,
+): void {
+  if (!isBatch || body.skipDuplicates === undefined) return;
+
+  if (typeof body.skipDuplicates !== "boolean") {
+    throw new ShapeError(`${method} skipDuplicates must be a boolean`);
+  }
+
+  args.skipDuplicates = body.skipDuplicates;
 }
 
 export function createModelGuardExtension(config: {
@@ -462,44 +657,26 @@ export function createModelGuardExtension(config: {
       const hasBodyProjection = "select" in parsed || "include" in parsed;
       const hasShapeProjection = !!shape.select || !!shape.include;
 
-      if (hasBodyProjection && !hasShapeProjection) {
-        throw new ShapeError(
-          `Guard shape does not define "select" or "include" for ${method} return projection`,
-        );
-      }
-
-      if ("select" in parsed && "include" in parsed) {
-        throw new ShapeError(
-          'Request body cannot define both "select" and "include"',
-        );
-      }
+      assertProjectionBody(
+        parsed,
+        method,
+        hasBodyProjection,
+        hasShapeProjection,
+      );
 
       if (!hasShapeProjection) return {};
 
-      if (!hasBodyProjection && !enforceProjection) return {};
-
-      if (!hasBodyProjection && enforceProjection) {
-        if (hasNestedClientControlledArgs(shape)) {
-          throw new ShapeError(
-            `Guard shape defines nested client-controlled projection args (orderBy/take/cursor/skip/where) ` +
-              `but the client did not provide select/include in the ${method} body. ` +
-              `With enforceProjection enabled, either always provide projection in the body ` +
-              `or remove client-controlled nested args from the shape.`,
-          );
-        }
+      if (!hasBodyProjection) {
+        if (!enforceProjection) return {};
+        assertNoNestedClientArgs(shape, method);
       }
 
       const projection = getProjection(shape, matchedKey, wasDynamic);
-
-      let projectionBody: Record<string, unknown>;
-
-      if (hasBodyProjection) {
-        projectionBody = {};
-        if ("select" in parsed) projectionBody.select = parsed.select;
-        if ("include" in parsed) projectionBody.include = parsed.include;
-      } else {
-        projectionBody = buildDefaultProjectionBody(shape);
-      }
+      const projectionBody = buildProjectionBody(
+        shape,
+        parsed,
+        hasBodyProjection,
+      );
 
       let validated: Record<string, unknown>;
 
@@ -515,23 +692,7 @@ export function createModelGuardExtension(config: {
         );
       }
 
-      if (Object.keys(projection.forcedIncludeTree).length > 0) {
-        applyForcedTree(validated!, "include", projection.forcedIncludeTree);
-      }
-
-      if (Object.keys(projection.forcedSelectTree).length > 0) {
-        applyForcedTree(validated!, "select", projection.forcedSelectTree);
-      }
-
-      if (Object.keys(projection.forcedIncludeCountWhere).length > 0) {
-        const ic = validated!.include as Record<string, unknown> | undefined;
-        if (ic) applyForcedCountWhere(ic, projection.forcedIncludeCountWhere);
-      }
-
-      if (Object.keys(projection.forcedSelectCountWhere).length > 0) {
-        const sc = validated!.select as Record<string, unknown> | undefined;
-        if (sc) applyForcedCountWhere(sc, projection.forcedSelectCountWhere);
-      }
+      applyProjectionForced(validated!, projection);
 
       return validated!;
     }
@@ -555,45 +716,9 @@ export function createModelGuardExtension(config: {
       let validatedWhere: Record<string, unknown> | undefined;
 
       if (built.schema) {
-        let sanitizedWhere = bodyWhere;
-
-        if (built.forcedOnlyKeys.size > 0 && isPlainObject(bodyWhere)) {
-          const w = { ...(bodyWhere as Record<string, unknown>) };
-
-          for (const key of built.forcedOnlyKeys) {
-            delete w[key];
-          }
-
-          sanitizedWhere = w;
-        }
-
-        try {
-          validatedWhere = built.schema.parse(sanitizedWhere) as
-            | Record<string, unknown>
-            | undefined;
-        } catch (err) {
-          wrapParseError(err, `Invalid "where" clause on model "${modelName}"`);
-        }
-      } else if (bodyWhere !== undefined) {
-        if (
-          bodyWhere === null ||
-          !isPlainObject(bodyWhere) ||
-          Object.keys(bodyWhere).length > 0
-        ) {
-          let hasOnlyForcedKeys = false;
-
-          if (isPlainObject(bodyWhere) && built.forcedOnlyKeys.size > 0) {
-            hasOnlyForcedKeys = Object.keys(bodyWhere).every((k) =>
-              built.forcedOnlyKeys.has(k),
-            );
-          }
-
-          if (!hasOnlyForcedKeys) {
-            throw new ShapeError(
-              "Guard shape where contains only forced conditions. Client where input is not accepted.",
-            );
-          }
-        }
+        validatedWhere = parseClientWhere(built, bodyWhere, modelName);
+      } else {
+        assertNoClientWhere(bodyWhere, built.forcedOnlyKeys);
       }
 
       if (hasWhereForced(built.forced)) {
@@ -645,47 +770,25 @@ export function createModelGuardExtension(config: {
       const built = getUniqueWhereBuilt(shape.where, matchedKey, wasDynamic);
       let result: Record<string, unknown> = {};
 
-      if (built.schema) {
-        if (bodyWhere !== undefined && bodyWhere !== null) {
-          if (!isObjectLike(bodyWhere)) {
-            throw new ShapeError(
-              `Invalid "where" on model "${modelName}": unique where must be an object`,
-            );
-          }
-
-          const bodyWhereObj = { ...(bodyWhere as Record<string, unknown>) };
-
-          const sanitized = hasWhereForced(built.forced)
-            ? stripUniqueWhereForcedInput(bodyWhereObj, built.forced)
-            : bodyWhereObj;
-
-          try {
-            result = built.schema.parse(sanitized) as Record<string, unknown>;
-          } catch (err) {
-            const allowedFields = Object.keys(shape.where!).join(", ");
-
-            wrapParseError(
-              err,
-              `Invalid unique "where" on model "${modelName}". Allowed fields: ${allowedFields}`,
-            );
-          }
-        }
-      } else if (bodyWhere !== undefined && bodyWhere !== null) {
-        if (isObjectLike(bodyWhere)) {
-          const bodyWhereObj = { ...(bodyWhere as Record<string, unknown>) };
-
-          const sanitized = hasWhereForced(built.forced)
-            ? stripUniqueWhereForcedInput(bodyWhereObj, built.forced)
-            : bodyWhereObj;
-
-          if (Object.keys(sanitized).length > 0) {
-            throw new ShapeError(
-              `Unique where on model "${modelName}" contains only forced values. Client where input is not accepted.`,
-            );
-          }
-        } else {
+      if (bodyWhere !== undefined && bodyWhere !== null) {
+        if (!isObjectLike(bodyWhere)) {
           throw new ShapeError(
             `Invalid "where" on model "${modelName}": unique where must be an object`,
+          );
+        }
+
+        const sanitized = sanitizeUniqueWhereInput(bodyWhere, built);
+
+        if (built.schema) {
+          result = parseUniqueClientWhere(
+            built,
+            sanitized,
+            shape.where!,
+            modelName,
+          );
+        } else if (Object.keys(sanitized).length > 0) {
+          throw new ShapeError(
+            `Unique where on model "${modelName}" contains only forced values. Client where input is not accepted.`,
           );
         }
       }
@@ -872,40 +975,14 @@ export function createModelGuardExtension(config: {
           allowRelationWrites,
         );
 
-        let args: Record<string, unknown>;
+        const args = buildCreateArgs(
+          method,
+          resolved.body,
+          dataSchema,
+          modelName,
+        );
 
-        if (method === "create") {
-          const data = validateAndMergeData(
-            resolved.body.data,
-            dataSchema,
-            method,
-            modelName,
-          );
-
-          args = { data };
-        } else {
-          if (!Array.isArray(resolved.body.data)) {
-            throw new ShapeError(`${method} expects data to be an array`);
-          }
-
-          if (resolved.body.data.length === 0) {
-            throw new ShapeError(`${method} received empty data array`);
-          }
-
-          const data = resolved.body.data.map((item: unknown) =>
-            validateAndMergeData(item, dataSchema, method, modelName),
-          );
-
-          args = { data };
-        }
-
-        if (isBatch && resolved.body.skipDuplicates !== undefined) {
-          if (typeof resolved.body.skipDuplicates !== "boolean") {
-            throw new ShapeError(`${method} skipDuplicates must be a boolean`);
-          }
-
-          args.skipDuplicates = resolved.body.skipDuplicates;
-        }
+        applySkipDuplicates(args, resolved.body, method, isBatch);
 
         if (supportsProjection) {
           const projectionArgs = resolveProjection(

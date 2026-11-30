@@ -55,6 +55,36 @@ export interface NullabilityOptions {
   allowNull?: boolean
 }
 
+function applyOptionalCreateNullability(
+  fieldSchema: z.ZodTypeAny,
+  handlesUndefined: boolean,
+  allowNull: boolean,
+): z.ZodTypeAny {
+  if (handlesUndefined) {
+    return allowNull ? fieldSchema.nullable() : fieldSchema
+  }
+  return allowNull ? fieldSchema.nullable().optional() : fieldSchema.optional()
+}
+
+function applyCreateNullability(
+  fieldMeta: FieldMeta,
+  fieldSchema: z.ZodTypeAny,
+  handlesUndefined: boolean,
+  allowNull: boolean,
+): z.ZodTypeAny {
+  if (!fieldMeta.isRequired) {
+    return applyOptionalCreateNullability(
+      fieldSchema,
+      handlesUndefined,
+      allowNull,
+    )
+  }
+  if (fieldMeta.hasDefault) {
+    return handlesUndefined ? fieldSchema : fieldSchema.optional()
+  }
+  return fieldSchema
+}
+
 export function applyCreateUpdateNullability(
   fieldMeta: FieldMeta,
   fieldSchema: z.ZodTypeAny,
@@ -64,20 +94,12 @@ export function applyCreateUpdateNullability(
   const allowNull = options.allowNull ?? true
 
   if (mode === 'create') {
-    if (!fieldMeta.isRequired) {
-      if (handlesUndefined) {
-        return allowNull ? fieldSchema.nullable() : fieldSchema
-      }
-      return allowNull
-        ? fieldSchema.nullable().optional()
-        : fieldSchema.optional()
-    }
-
-    if (fieldMeta.hasDefault) {
-      return handlesUndefined ? fieldSchema : fieldSchema.optional()
-    }
-
-    return fieldSchema
+    return applyCreateNullability(
+      fieldMeta,
+      fieldSchema,
+      handlesUndefined,
+      allowNull,
+    )
   }
 
   if (!fieldMeta.isRequired && allowNull) {
@@ -85,6 +107,172 @@ export function applyCreateUpdateNullability(
   }
 
   return fieldSchema.optional()
+}
+
+function requireModelFields(typeMap: TypeMap, model: string) {
+  const modelFields = typeMap[model]
+  if (!modelFields) throw new ShapeError(`Unknown model: ${model}`)
+  return modelFields
+}
+
+function validateInputPickField(
+  modelFields: TypeMap[string],
+  model: string,
+  name: string,
+): void {
+  const meta = modelFields[name]
+  if (!meta)
+    throw new ShapeError(`Unknown field "${name}" on model "${model}"`)
+  if (meta.isRelation)
+    throw new ShapeError(
+      `Field "${name}" cannot be used in input schema (relation field)`,
+    )
+  if (meta.isUpdatedAt)
+    throw new ShapeError(
+      `Field "${name}" cannot be used in input schema (updatedAt field)`,
+    )
+  if (meta.isUnsupported)
+    throw new ShapeError(
+      `Field "${name}" on model "${model}" has an Unsupported type and cannot be used in input schema`,
+    )
+}
+
+function assertKnownFields(
+  modelFields: TypeMap[string],
+  model: string,
+  names: readonly string[],
+): void {
+  for (const name of names) {
+    if (!modelFields[name])
+      throw new ShapeError(`Unknown field "${name}" on model "${model}"`)
+  }
+}
+
+function selectInputFieldNames(
+  modelFields: TypeMap[string],
+  model: string,
+  opts: InputOpts,
+): string[] {
+  const fieldNames = Object.keys(modelFields).filter((name) => {
+    const meta = modelFields[name]
+    return !meta.isRelation && !meta.isUpdatedAt && !meta.isUnsupported
+  })
+
+  if (opts.pick) {
+    const pick = opts.pick
+    for (const name of pick) validateInputPickField(modelFields, model, name)
+    return fieldNames.filter((n) => pick.includes(n))
+  }
+  if (opts.omit) {
+    const omit = opts.omit
+    assertKnownFields(modelFields, model, omit)
+    return fieldNames.filter((n) => !omit.includes(n))
+  }
+  return fieldNames
+}
+
+function validateModelPick(
+  modelFields: TypeMap[string],
+  model: string,
+  pick: readonly string[],
+  includeKeys: ReadonlySet<string>,
+): void {
+  for (const name of pick) {
+    const meta = modelFields[name]
+    if (!meta)
+      throw new ShapeError(`Unknown field "${name}" on model "${model}"`)
+    if (meta.isRelation && !includeKeys.has(name)) {
+      throw new ShapeError(
+        `Field "${name}" is a relation on model "${model}". Use include: { ${name}: ... } instead of pick.`,
+      )
+    }
+    if (meta.isUnsupported)
+      throw new ShapeError(
+        `Field "${name}" on model "${model}" has an Unsupported type and cannot be used in output schema`,
+      )
+  }
+}
+
+function selectModelScalarNames(
+  modelFields: TypeMap[string],
+  opts: ModelOpts,
+): string[] {
+  const scalarNames = Object.keys(modelFields).filter((name) => {
+    const meta = modelFields[name]
+    return !meta.isRelation && !meta.isUnsupported
+  })
+
+  if (opts.pick) {
+    const pick = opts.pick
+    return scalarNames.filter((n) => pick.includes(n))
+  }
+  if (opts.omit) {
+    const omit = opts.omit
+    return scalarNames.filter((n) => !omit.includes(n))
+  }
+  return scalarNames
+}
+
+function resolveModelDepth(
+  opts: ModelOpts,
+  depth: number,
+  maxDepth: number | undefined,
+): number {
+  if (opts.pick && opts.omit) {
+    throw new ShapeError('ModelOpts cannot define both "pick" and "omit"')
+  }
+
+  const effectiveMaxDepth = maxDepth ?? opts.maxDepth ?? DEFAULT_MAX_DEPTH
+  if (depth > effectiveMaxDepth) {
+    throw new ShapeError(
+      `Maximum include depth (${effectiveMaxDepth}) exceeded`,
+    )
+  }
+  return effectiveMaxDepth
+}
+
+const countSchema = () => z.number().int().min(0)
+
+function validateCountRelation(
+  modelFields: TypeMap[string],
+  model: string,
+  relName: string,
+): void {
+  const meta = modelFields[relName]
+  if (!meta)
+    throw new ShapeError(
+      `Unknown field "${relName}" on model "${model}" in _count`,
+    )
+  if (!meta.isRelation)
+    throw new ShapeError(
+      `Field "${relName}" is not a relation on model "${model}" in _count`,
+    )
+  if (!meta.isList)
+    throw new ShapeError(
+      `Field "${relName}" is a to-one relation on model "${model}" in _count. Only to-many relations support _count.`,
+    )
+}
+
+function buildCountObjectSchema(
+  modelFields: TypeMap[string],
+  model: string,
+  count: NonNullable<ModelOpts['_count']>,
+): z.ZodTypeAny {
+  const countFields: Record<string, z.ZodTypeAny> = {}
+  if (count === true) {
+    const listRelationNames = Object.keys(modelFields).filter(
+      (n) => modelFields[n].isRelation && modelFields[n].isList,
+    )
+    for (const relName of listRelationNames) {
+      countFields[relName] = countSchema()
+    }
+  } else {
+    for (const relName of Object.keys(count)) {
+      validateCountRelation(modelFields, model, relName)
+      countFields[relName] = countSchema()
+    }
+  }
+  return z.object(countFields)
 }
 
 export function createSchemaBuilder(
@@ -96,14 +284,31 @@ export function createSchemaBuilder(
 ) {
   const chainCache = new Map<string, z.ZodTypeAny>()
 
+  function applyZodChain(
+    model: string,
+    field: string,
+    fieldMeta: FieldMeta,
+    base: z.ZodTypeAny,
+  ): z.ZodTypeAny {
+    const chainFn = zodChains[model]?.[field]
+    if (!chainFn) return base
+    try {
+      return chainFn(base)
+    } catch (err: any) {
+      throw new ShapeError(
+        `Invalid @zod directive on ${model}.${field} (${fieldMeta.type}): ${err.message}`,
+        { cause: err },
+      )
+    }
+  }
+
   function buildFieldSchema(model: string, field: string): z.ZodTypeAny {
     const cacheKey = `${model}.${field}`
 
     const cached = lruGet(chainCache, cacheKey)
     if (cached) return cached
 
-    const modelFields = typeMap[model]
-    if (!modelFields) throw new ShapeError(`Unknown model: ${model}`)
+    const modelFields = requireModelFields(typeMap, model)
 
     const fieldMeta = modelFields[field]
     if (!fieldMeta)
@@ -111,18 +316,7 @@ export function createSchemaBuilder(
 
     const base = createBaseType(fieldMeta, enumMap, scalarBase)
 
-    let result = base
-    const chainFn = zodChains[model]?.[field]
-    if (chainFn) {
-      try {
-        result = chainFn(base)
-      } catch (err: any) {
-        throw new ShapeError(
-          `Invalid @zod directive on ${model}.${field} (${fieldMeta.type}): ${err.message}`,
-          { cause: err },
-        )
-      }
-    }
+    let result = applyZodChain(model, field, fieldMeta, base)
 
     if (
       !fieldMeta.isEnum &&
@@ -137,14 +331,48 @@ export function createSchemaBuilder(
   }
 
   function buildBaseFieldSchema(model: string, field: string): z.ZodTypeAny {
-    const modelFields = typeMap[model]
-    if (!modelFields) throw new ShapeError(`Unknown model: ${model}`)
+    const modelFields = requireModelFields(typeMap, model)
 
     const fieldMeta = modelFields[field]
     if (!fieldMeta)
       throw new ShapeError(`Unknown field "${field}" on model "${model}"`)
 
     return createBaseType(fieldMeta, enumMap, scalarBase)
+  }
+
+  function resolveInputField(
+    model: string,
+    name: string,
+    opts: InputOpts,
+    zodDefaultSet: ReadonlySet<string> | undefined,
+  ): { baseSchema: z.ZodTypeAny; handlesUndefined: boolean } {
+    const refine = opts.refine
+    if (!refine?.[name]) {
+      return {
+        baseSchema: buildFieldSchema(model, name),
+        handlesUndefined:
+          zodDefaultSet !== undefined && zodDefaultSet.has(name),
+      }
+    }
+
+    let refined: unknown
+    try {
+      refined = refine[name](buildBaseFieldSchema(model, name))
+    } catch (err: any) {
+      throw new ShapeError(
+        `Refine function for "${model}.${name}" threw: ${err.message}`,
+        { cause: err },
+      )
+    }
+    if (!isZodSchema(refined)) {
+      throw new ShapeError(
+        `Refine function for "${model}.${name}" must return a Zod schema`,
+      )
+    }
+    return {
+      baseSchema: refined,
+      handlesUndefined: schemaProducesValueForUndefined(refined),
+    }
   }
 
   function buildInputSchema(model: string, opts: InputOpts): InputSchema {
@@ -155,81 +383,30 @@ export function createSchemaBuilder(
     const mode = opts.mode ?? 'create'
     const allowNull = opts.allowNull ?? true
 
-    const modelFields = typeMap[model]
-    if (!modelFields) throw new ShapeError(`Unknown model: ${model}`)
+    const modelFields = requireModelFields(typeMap, model)
 
     const zodDefaultFields = zodDefaults[model]
     const zodDefaultSet = zodDefaultFields
       ? new Set(zodDefaultFields)
       : undefined
 
-    let fieldNames = Object.keys(modelFields).filter((name) => {
-      const meta = modelFields[name]
-      return !meta.isRelation && !meta.isUpdatedAt && !meta.isUnsupported
-    })
-
-    if (opts.pick) {
-      for (const name of opts.pick) {
-        const meta = modelFields[name]
-        if (!meta)
-          throw new ShapeError(`Unknown field "${name}" on model "${model}"`)
-        if (meta.isRelation)
-          throw new ShapeError(
-            `Field "${name}" cannot be used in input schema (relation field)`,
-          )
-        if (meta.isUpdatedAt)
-          throw new ShapeError(
-            `Field "${name}" cannot be used in input schema (updatedAt field)`,
-          )
-        if (meta.isUnsupported)
-          throw new ShapeError(
-            `Field "${name}" on model "${model}" has an Unsupported type and cannot be used in input schema`,
-          )
-      }
-      fieldNames = fieldNames.filter((n) => opts.pick!.includes(n))
-    } else if (opts.omit) {
-      for (const name of opts.omit) {
-        if (!modelFields[name])
-          throw new ShapeError(`Unknown field "${name}" on model "${model}"`)
-      }
-      fieldNames = fieldNames.filter((n) => !opts.omit!.includes(n))
-    }
+    const fieldNames = selectInputFieldNames(modelFields, model, opts)
 
     const schemaMap: Record<string, z.ZodTypeAny> = {}
 
     for (const name of fieldNames) {
-      const fieldMeta = modelFields[name]
-      let baseSchema: z.ZodTypeAny
-      let handlesUndefined: boolean
+      const { baseSchema, handlesUndefined } = resolveInputField(
+        model,
+        name,
+        opts,
+        zodDefaultSet,
+      )
 
-      if (opts.refine?.[name]) {
-        let refined: unknown
-        try {
-          refined = opts.refine[name](buildBaseFieldSchema(model, name))
-        } catch (err: any) {
-          throw new ShapeError(
-            `Refine function for "${model}.${name}" threw: ${err.message}`,
-            { cause: err },
-          )
-        }
-        if (!isZodSchema(refined)) {
-          throw new ShapeError(
-            `Refine function for "${model}.${name}" must return a Zod schema`,
-          )
-        }
-        baseSchema = refined
-        handlesUndefined = schemaProducesValueForUndefined(baseSchema)
-      } else {
-        baseSchema = buildFieldSchema(model, name)
-        handlesUndefined =
-          zodDefaultSet !== undefined && zodDefaultSet.has(name)
-      }
-
-      schemaMap[name] = applyCreateUpdateNullability(fieldMeta, baseSchema, {
-        mode,
-        handlesUndefined,
-        allowNull,
-      })
+      schemaMap[name] = applyCreateUpdateNullability(
+        modelFields[name],
+        baseSchema,
+        { mode, handlesUndefined, allowNull },
+      )
     }
 
     let schema = z.object(schemaMap).strict()
@@ -246,132 +423,82 @@ export function createSchemaBuilder(
     }
   }
 
+  function buildOutputScalarSchema(fieldMeta: FieldMeta): z.ZodTypeAny {
+    const fieldSchema = createBaseType(fieldMeta, enumMap, scalarBase)
+    return fieldMeta.isRequired ? fieldSchema : fieldSchema.nullable()
+  }
+
+  function buildIncludeSchema(
+    model: string,
+    modelFields: TypeMap[string],
+    relName: string,
+    relOpts: ModelOpts,
+    depth: number,
+    effectiveMaxDepth: number,
+  ): z.ZodTypeAny {
+    const fieldMeta = modelFields[relName]
+    if (!fieldMeta)
+      throw new ShapeError(`Unknown field "${relName}" on model "${model}"`)
+    if (!fieldMeta.isRelation)
+      throw new ShapeError(
+        `Field "${relName}" is not a relation on model "${model}"`,
+      )
+
+    const relatedModel = fieldMeta.type
+    if (!typeMap[relatedModel]) {
+      throw new ShapeError(
+        `Related model "${relatedModel}" not found in type map`,
+      )
+    }
+    const relSchema: z.ZodTypeAny = buildModelSchema(
+      relatedModel,
+      relOpts,
+      depth + 1,
+      effectiveMaxDepth,
+    )
+    if (fieldMeta.isList) return z.array(relSchema)
+    if (!fieldMeta.isRequired) return relSchema.nullable()
+    return relSchema
+  }
+
   function buildModelSchema(
     model: string,
     opts: ModelOpts,
     depth = 0,
     maxDepth?: number,
   ): z.ZodObject<any> {
-    if (opts.pick && opts.omit) {
-      throw new ShapeError('ModelOpts cannot define both "pick" and "omit"')
-    }
+    const effectiveMaxDepth = resolveModelDepth(opts, depth, maxDepth)
 
-    const effectiveMaxDepth = maxDepth ?? opts.maxDepth ?? DEFAULT_MAX_DEPTH
-    if (depth > effectiveMaxDepth) {
-      throw new ShapeError(
-        `Maximum include depth (${effectiveMaxDepth}) exceeded`,
-      )
-    }
-
-    const modelFields = typeMap[model]
-    if (!modelFields) throw new ShapeError(`Unknown model: ${model}`)
+    const modelFields = requireModelFields(typeMap, model)
 
     const includeKeys = new Set(Object.keys(opts.include ?? {}))
 
-    if (opts.pick) {
-      for (const name of opts.pick) {
-        const meta = modelFields[name]
-        if (!meta)
-          throw new ShapeError(`Unknown field "${name}" on model "${model}"`)
-        if (meta.isRelation && !includeKeys.has(name)) {
-          throw new ShapeError(
-            `Field "${name}" is a relation on model "${model}". Use include: { ${name}: ... } instead of pick.`,
-          )
-        }
-        if (meta.isUnsupported)
-          throw new ShapeError(
-            `Field "${name}" on model "${model}" has an Unsupported type and cannot be used in output schema`,
-          )
-      }
-    }
-    if (opts.omit) {
-      for (const name of opts.omit) {
-        if (!modelFields[name])
-          throw new ShapeError(`Unknown field "${name}" on model "${model}"`)
-      }
-    }
-
-    let scalarNames = Object.keys(modelFields).filter((name) => {
-      const meta = modelFields[name]
-      return !meta.isRelation && !meta.isUnsupported
-    })
-
-    if (opts.pick) {
-      scalarNames = scalarNames.filter((n) => opts.pick!.includes(n))
-    } else if (opts.omit) {
-      scalarNames = scalarNames.filter((n) => !opts.omit!.includes(n))
-    }
+    if (opts.pick) validateModelPick(modelFields, model, opts.pick, includeKeys)
+    if (opts.omit) assertKnownFields(modelFields, model, opts.omit)
 
     const schemaMap: Record<string, z.ZodTypeAny> = {}
 
-    for (const name of scalarNames) {
-      const fieldMeta = modelFields[name]
-      let fieldSchema = createBaseType(fieldMeta, enumMap, scalarBase)
-      if (!fieldMeta.isRequired) {
-        fieldSchema = fieldSchema.nullable()
-      }
-      schemaMap[name] = fieldSchema
+    for (const name of selectModelScalarNames(modelFields, opts)) {
+      schemaMap[name] = buildOutputScalarSchema(modelFields[name])
     }
 
     for (const [relName, relOpts] of Object.entries(opts.include ?? {})) {
-      const fieldMeta = modelFields[relName]
-      if (!fieldMeta)
-        throw new ShapeError(`Unknown field "${relName}" on model "${model}"`)
-      if (!fieldMeta.isRelation)
-        throw new ShapeError(
-          `Field "${relName}" is not a relation on model "${model}"`,
-        )
-
-      const relatedModel = fieldMeta.type
-      if (!typeMap[relatedModel]) {
-        throw new ShapeError(
-          `Related model "${relatedModel}" not found in type map`,
-        )
-      }
-      let relSchema: z.ZodTypeAny = buildModelSchema(
-        relatedModel,
+      schemaMap[relName] = buildIncludeSchema(
+        model,
+        modelFields,
+        relName,
         relOpts,
-        depth + 1,
+        depth,
         effectiveMaxDepth,
       )
-      if (fieldMeta.isList) {
-        relSchema = z.array(relSchema)
-      } else if (!fieldMeta.isRequired) {
-        relSchema = relSchema.nullable()
-      }
-      schemaMap[relName] = relSchema
     }
 
     if (opts._count) {
-      const listRelationNames = Object.keys(modelFields).filter(
-        (n) => modelFields[n].isRelation && modelFields[n].isList,
+      schemaMap['_count'] = buildCountObjectSchema(
+        modelFields,
+        model,
+        opts._count,
       )
-
-      if (opts._count === true) {
-        const countFields: Record<string, z.ZodTypeAny> = {}
-        for (const relName of listRelationNames) {
-          countFields[relName] = z.number().int().min(0)
-        }
-        schemaMap['_count'] = z.object(countFields)
-      } else {
-        const countFields: Record<string, z.ZodTypeAny> = {}
-        for (const relName of Object.keys(opts._count)) {
-          if (!modelFields[relName])
-            throw new ShapeError(
-              `Unknown field "${relName}" on model "${model}" in _count`,
-            )
-          if (!modelFields[relName].isRelation)
-            throw new ShapeError(
-              `Field "${relName}" is not a relation on model "${model}" in _count`,
-            )
-          if (!modelFields[relName].isList)
-            throw new ShapeError(
-              `Field "${relName}" is a to-one relation on model "${model}" in _count. Only to-many relations support _count.`,
-            )
-          countFields[relName] = z.number().int().min(0)
-        }
-        schemaMap['_count'] = z.object(countFields)
-      }
     }
 
     let schema = z.object(schemaMap)

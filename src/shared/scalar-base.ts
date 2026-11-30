@@ -2,25 +2,68 @@ import { z } from "zod";
 
 export type ScalarBaseMap = Record<string, () => z.ZodTypeAny>;
 
+const PRISMA_NULL_SENTINEL_NAMES = new Set<unknown>(["DbNull", "JsonNull", "AnyNull"]);
+
 function isPrismaNullSentinel(value: unknown): boolean {
   if (value === null || typeof value !== "object") return false;
   const tag = (value as { _tag?: unknown })._tag;
-  if (tag === "DbNull" || tag === "JsonNull" || tag === "AnyNull") return true;
+  if (PRISMA_NULL_SENTINEL_NAMES.has(tag)) return true;
   const constructorName = (value as { constructor?: { name?: unknown } }).constructor?.name;
-  if (
-    constructorName === "DbNull" ||
-    constructorName === "JsonNull" ||
-    constructorName === "AnyNull"
-  ) {
+  return PRISMA_NULL_SENTINEL_NAMES.has(constructorName);
+}
+
+type JsonSafeEntry = { tag: "visit"; value: unknown } | { tag: "exit"; ref: object };
+
+function pushVisits(stack: JsonSafeEntry[], values: ArrayLike<unknown>): void {
+  for (let i = 0; i < values.length; i++) {
+    stack.push({ tag: "visit", value: values[i] });
+  }
+}
+
+function pushChildren(current: object, stack: JsonSafeEntry[]): boolean {
+  if (Array.isArray(current)) {
+    pushVisits(stack, current);
     return true;
   }
-  return false;
+  const proto = Object.getPrototypeOf(current);
+  if (proto !== Object.prototype && proto !== null) return false;
+  pushVisits(stack, Object.values(current as Record<string, unknown>));
+  return true;
+}
+
+function visitObject(
+  current: object,
+  stack: JsonSafeEntry[],
+  ancestors: Set<object>,
+): boolean {
+  if (ancestors.has(current)) return false;
+  ancestors.add(current);
+  stack.push({ tag: "exit", ref: current });
+  return pushChildren(current, stack);
+}
+
+function visitValue(
+  current: unknown,
+  stack: JsonSafeEntry[],
+  ancestors: Set<object>,
+): boolean {
+  if (current === undefined) return false;
+  if (current === null || isPrismaNullSentinel(current)) return true;
+  switch (typeof current) {
+    case "string":
+    case "boolean":
+      return true;
+    case "number":
+      return Number.isFinite(current);
+    case "object":
+      return visitObject(current, stack, ancestors);
+    default:
+      return false;
+  }
 }
 
 function isJsonSafe(value: unknown): boolean {
-  type Entry = { tag: "visit"; value: unknown } | { tag: "exit"; ref: object };
-
-  const stack: Entry[] = [{ tag: "visit", value }];
+  const stack: JsonSafeEntry[] = [{ tag: "visit", value }];
   const ancestors = new Set<object>();
 
   while (stack.length > 0) {
@@ -31,40 +74,7 @@ function isJsonSafe(value: unknown): boolean {
       continue;
     }
 
-    const current = entry.value;
-
-    if (current === undefined) return false;
-    if (current === null) continue;
-    if (isPrismaNullSentinel(current)) continue;
-
-    switch (typeof current) {
-      case "string":
-      case "boolean":
-        continue;
-      case "number":
-        if (!Number.isFinite(current)) return false;
-        continue;
-      case "object": {
-        if (ancestors.has(current)) return false;
-        ancestors.add(current);
-        stack.push({ tag: "exit", ref: current });
-        if (Array.isArray(current)) {
-          for (let i = 0; i < current.length; i++) {
-            stack.push({ tag: "visit", value: current[i] });
-          }
-          continue;
-        }
-        const proto = Object.getPrototypeOf(current);
-        if (proto !== Object.prototype && proto !== null) return false;
-        const values = Object.values(current as Record<string, unknown>);
-        for (let i = 0; i < values.length; i++) {
-          stack.push({ tag: "visit", value: values[i] });
-        }
-        continue;
-      }
-      default:
-        return false;
-    }
+    if (!visitValue(entry.value, stack, ancestors)) return false;
   }
 
   return true;

@@ -63,6 +63,8 @@
     "esbuild": "^0.28.2",
     "@semantic-release/npm": {
       "npm": "^11.21.1"
-    }
+    },
+    "effect": "^3.22.1",
+    "mysql2": "^3.25.0"
   }
 }
